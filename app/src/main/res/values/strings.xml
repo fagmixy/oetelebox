@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">oetelebox</string>
+    <string name="player_title">Video Player</string>
+    <string name="action_close">Close</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_prev">Prev</string>
+    <string name="action_next">Next</string>
+    <string name="action_tracks">Audio / Subs</string>
+    <string name="action_external">Open external</string>
+    <string name="action_copy_link">Copy link</string>
+    <string name="login_banner">Sign in with your TeleBox account (use D-pad &amp; OK)</string>
+    <string name="sniff_banner">Open the video and press Play. oetelebox will launch ExoPlayer automatically.</string>
+    <string name="tracks_dialog_title">Audio &amp; Subtitle Tracks</string>
+    <string name="track_audio_section">Audio</string>
+    <string name="track_subtitle_section">Subtitles</string>
+    <string name="track_off">Off</string>
+    <string name="track_auto">Auto / Default</string>
+    <string name="no_external_player">No external video player found</string>
+    <string name="error_no_stream">Unable to play this stream.</string>
+    <string name="msg_signed_in">Signed in</string>
+    <string name="msg_link_copied">Link copied</string>
+</resources>
