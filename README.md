@@ -1,11 +1,11 @@
-<div align="center">
+# TeleBox Player
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Android app to browse a TeleBox / LinkBox share link and stream its videos.
 
-  <h1>Built with AI Studio</h2>
+- Folder browsing with thumbnails, durations and sizes
+- Search inside a folder, breadcrumbs, Android back button
+- Built-in player (MP4 + HLS) with Prev/Next and autoplay
+- "Open in VLC" and "Copy link"
+- Share a link from any app → "TeleBox Player" to open it directly
 
-  <p>The fastest path from prompt to production with Gemini.</p>
-
-  <a href="https://aistudio.google.com/apps">Start building</a>
-
-</div>
+The APK is built by GitHub Actions on every push to `main`; download it from the repo's **Releases** page.
