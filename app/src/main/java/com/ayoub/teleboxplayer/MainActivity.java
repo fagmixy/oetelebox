@@ -21,6 +21,7 @@ import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -43,7 +44,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -51,20 +56,30 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends ComponentActivity {
 
+    /** Standard modern Android Chrome UA for API/login compatibility. */
     static final String UA =
             "Mozilla/5.0 (Linux; Android 13; TV) AppleWebKit/537.36 (KHTML, like Gecko) "
-                    + "Chrome/124.0 Mobile Safari/537.36";
+                    + "Chrome/128.0.0.0 Mobile Safari/537.36";
+
+    /** Modern Desktop Chrome UA for the sniffer WebView to prevent mobile linkbox:// redirects. */
+    static final String DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    + "Chrome/128.0.0.0 Safari/537.36";
 
     private static final String PREFS_NAME = "telebox";
     private static final String LOGIN_URL = "https://www.linkbox.to/admin/account";
+    private static final String FALLBACK_WEB_HOST = "https://www.linkbox.to";
     private static final int MAX_HTTP_BYTES = 8_000_000;
     private static final int TV_TEXT_ZOOM = 100;
 
     private static final Pattern MEDIA_PATTERN = Pattern.compile(
-            "\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|$)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern TELEBOX_HOST_PATTERN = Pattern.compile(
-            "nuplink|linkbox|telebox|lbx\\.|aht\\.", Pattern.CASE_INSENSITIVE);
+            "\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SKIP_MEDIA_PATTERN = Pattern.compile(
+            "\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|doubleclick|googlesyndication|analytics|avatar|thumb|poster",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern HTTP_LINK_PATTERN = Pattern.compile("https?://\\S+");
+    private static final Pattern FALLBACK_URL_PATTERN = Pattern.compile(
+            "S\\.browser_fallback_url=([^;]+)", Pattern.CASE_INSENSITIVE);
 
     /** Collects the session/API tokens the signed-in site shows or stores. */
     private static final String FIND_TOKEN_JS =
@@ -109,6 +124,41 @@ public class MainActivity extends ComponentActivity {
             + "vp.content='width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no';"
             + "}catch(e){}})()";
 
+    /**
+     * Injected into the sniffer WebView to:
+     * 1) Stop linkbox:// / intent:// redirects triggered by JavaScript window.open.
+     * 2) Add clear D-pad focus rings on remote-navigable controls.
+     * 3) Report media stream URLs discovered via fetch(), XMLHttpRequest, or <video>.
+     */
+    private static final String TV_SNIFF_HOOK_JS =
+            "(function(){try{"
+            + "if(!document.getElementById('oe_tv_sniff_css')){"
+            + "  var st=document.createElement('style');st.id='oe_tv_sniff_css';"
+            + "  st.textContent='a:focus,button:focus,input:focus,[role=\"button\"]:focus,video:focus{outline:3px solid #60A5FA!important;outline-offset:2px!important;box-shadow:0 0 0 4px rgba(61,139,255,.35)!important;}';"
+            + "  (document.head||document.documentElement).appendChild(st);"
+            + "}"
+            + "if(window.__oeSniffHooked)return;window.__oeSniffHooked=true;"
+            + "var MEDIA_RE=/\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)/i;"
+            + "var SKIP_RE=/\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|avatar|thumb|poster|analytics/i;"
+            + "function report(u){try{if(!u||typeof u!=='string')return;"
+            + "  if(u.indexOf('//')===0)u='https:'+u;"
+            + "  if(/^https?:\\/\\//i.test(u)&&MEDIA_RE.test(u)&&!SKIP_RE.test(u)&&window.SniffBridge&&SniffBridge.reportMedia){"
+            + "    SniffBridge.reportMedia(u,location.href);}"
+            + "}catch(_){}}"
+            + "var origOpen=window.open;"
+            + "window.open=function(u){try{if(typeof u==='string'&&!/^https?:\\/\\//i.test(u)&&!u.startsWith('/'))return null;}catch(_){}"
+            + "  return origOpen?origOpen.apply(window,arguments):null;};"
+            + "if(window.fetch){var origFetch=window.fetch;window.fetch=function(input){"
+            + "  try{var u=typeof input==='string'?input:(input&&input.url);report(u);}catch(_){}"
+            + "  return origFetch.apply(this,arguments);};}"
+            + "if(window.XMLHttpRequest){var origXhr=XMLHttpRequest.prototype.open;"
+            + "  XMLHttpRequest.prototype.open=function(m,u){try{report(String(u||''));}catch(_){}return origXhr.apply(this,arguments);};}"
+            + "if(window.HTMLMediaElement){var origPlay=HTMLMediaElement.prototype.play;"
+            + "  HTMLMediaElement.prototype.play=function(){try{report(this.currentSrc||this.src);var srcEl=this.querySelector&&this.querySelector('source[src]');if(srcEl)report(srcEl.src);}catch(_){}"
+            + "  return origPlay.apply(this,arguments);};}"
+            + "setInterval(function(){try{document.querySelectorAll('video,source').forEach(function(el){report(el.currentSrc||el.src);});}catch(_){}},1200);"
+            + "}catch(e){}})()";
+
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -121,6 +171,7 @@ public class MainActivity extends ComponentActivity {
     private LinearLayout sniffPanel;
     private WebView sniffWeb;
     private volatile boolean sniffDone;
+    private volatile String sniffLastPageUrl = "";
     private String pendingShared;
 
     @Override
@@ -131,7 +182,7 @@ public class MainActivity extends ComponentActivity {
         root.setBackgroundColor(Color.parseColor("#0B0E14"));
 
         web = new WebView(this);
-        configureWebView(web, true);
+        configureWebView(web, true, UA);
         web.setBackgroundColor(Color.parseColor("#0B0E14"));
         web.setFocusable(true);
         web.setFocusableInTouchMode(true);
@@ -143,6 +194,11 @@ public class MainActivity extends ComponentActivity {
                 if (url.startsWith("file:///android_asset/")) return false;
                 if (isHttpUrl(url)) {
                     openInBrowserFallback(url);
+                    return true;
+                }
+                String converted = resolveCustomSchemeToHttps(url, FALLBACK_WEB_HOST);
+                if (converted != null) {
+                    showSniff(converted);
                 }
                 return true;
             }
@@ -186,7 +242,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private void configureWebView(WebView target, boolean autoplayAllowed) {
+    private void configureWebView(WebView target, boolean autoplayAllowed, String userAgent) {
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(target, true);
@@ -206,7 +262,7 @@ public class MainActivity extends ComponentActivity {
         s.setAllowContentAccess(false);
         s.setAllowFileAccessFromFileURLs(false);
         s.setAllowUniversalAccessFromFileURLs(false);
-        s.setUserAgentString(UA);
+        s.setUserAgentString(userAgent);
     }
 
     private SharedPreferences prefs() {
@@ -227,6 +283,115 @@ public class MainActivity extends ComponentActivity {
         if (url == null) return false;
         String lower = url.trim().toLowerCase(Locale.US);
         return lower.startsWith("http://") || lower.startsWith("https://");
+    }
+
+    /**
+     * Converts custom app deep links (linkbox://, telebox://, intent://, etc.)
+     * into safe https:// web URLs so WebView never displays ERR_UNKNOWN_URL_SCHEME.
+     */
+    private String resolveCustomSchemeToHttps(String rawUrl, String currentPageUrl) {
+        if (rawUrl == null) return null;
+        String trimmed = rawUrl.trim();
+        String lower = trimmed.toLowerCase(Locale.US);
+        if (isHttpUrl(trimmed)) return trimmed;
+
+        // 1) intent://...#Intent;...;S.browser_fallback_url=...;end
+        if (lower.startsWith("intent://")) {
+            Matcher m = FALLBACK_URL_PATTERN.matcher(trimmed);
+            if (m.find()) {
+                try {
+                    String decoded = URLDecoder.decode(m.group(1), "UTF-8");
+                    if (isHttpUrl(decoded)) return decoded;
+                } catch (Exception ignored) { }
+            }
+            int hashIdx = trimmed.indexOf('#');
+            String body = hashIdx > 0 ? trimmed.substring("intent://".length(), hashIdx) : trimmed.substring("intent://".length());
+            if (body.contains("linkbox") || body.contains("telebox")) {
+                return resolveCustomSchemeToHttps("linkbox://" + body, currentPageUrl);
+            }
+            return null;
+        }
+
+        // 2) linkbox:// or telebox:// deep links
+        if (lower.startsWith("linkbox://") || lower.startsWith("telebox://")) {
+            Uri uri = Uri.parse(trimmed);
+            String hostBase = extractOrigin(currentPageUrl);
+            if (hostBase == null) hostBase = FALLBACK_WEB_HOST;
+
+            String[] urlKeys = {"browser_fallback_url", "url", "link", "target", "web_url", "redirect", "fallback"};
+            for (String key : urlKeys) {
+                String val = uri.getQueryParameter(key);
+                if (val != null && !val.trim().isEmpty()) {
+                    try {
+                        String decoded = val.trim();
+                        if (!isHttpUrl(decoded)) decoded = URLDecoder.decode(decoded, "UTF-8");
+                        if (isHttpUrl(decoded)) return decoded;
+                    } catch (Exception ignored) { }
+                }
+            }
+
+            String shareToken = firstNonEmpty(
+                    uri.getQueryParameter("shareToken"),
+                    uri.getQueryParameter("share_token"),
+                    uri.getQueryParameter("s"),
+                    uri.getQueryParameter("token")
+            );
+            if (shareToken != null) {
+                return hostBase + "/s/" + Uri.encode(shareToken);
+            }
+
+            String itemId = firstNonEmpty(
+                    uri.getQueryParameter("itemId"),
+                    uri.getQueryParameter("item_id"),
+                    uri.getQueryParameter("id")
+            );
+            if (itemId != null) {
+                return hostBase + "/f/" + Uri.encode(itemId);
+            }
+
+            String path = uri.getPath();
+            if (path != null && !path.trim().isEmpty() && !"/".equals(path.trim())) {
+                String cleanPath = path.startsWith("/") ? path : "/" + path;
+                if (cleanPath.matches(".*\\/(s|i|d|f)\\/[A-Za-z0-9_\\-]+.*")) {
+                    String query = uri.getEncodedQuery();
+                    return hostBase + cleanPath + (query != null && !query.isEmpty() ? "?" + query : "");
+                }
+            }
+            return null;
+        }
+
+        // Ignore market://, mailto:, tel:, or other unsupported schemes cleanly
+        return null;
+    }
+
+    private String firstNonEmpty(String... values) {
+        for (String v : values) {
+            if (v != null && !v.trim().isEmpty()) return v.trim();
+        }
+        return null;
+    }
+
+    private String extractOrigin(String url) {
+        if (!isHttpUrl(url)) return null;
+        try {
+            Uri u = Uri.parse(url);
+            if (u.getScheme() == null || u.getAuthority() == null) return null;
+            return u.getScheme() + "://" + u.getAuthority();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean handleWebNavigation(WebView view, String rawUrl) {
+        if (isHttpUrl(rawUrl)) {
+            return false;
+        }
+        String current = view.getUrl();
+        String converted = resolveCustomSchemeToHttps(rawUrl, current);
+        if (converted != null && !converted.equals(current)) {
+            view.loadUrl(converted);
+        }
+        return true; // Always block unknown schemes to avoid ERR_UNKNOWN_URL_SCHEME
     }
 
     private boolean isTvDevice() {
@@ -307,12 +472,17 @@ public class MainActivity extends ComponentActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         loginWeb = new WebView(this);
-        configureWebView(loginWeb, false);
+        configureWebView(loginWeb, false, UA);
         loginWeb.setBackgroundColor(Color.parseColor("#0B0E14"));
         loginWeb.setFocusable(true);
         loginWeb.setFocusableInTouchMode(true);
         loginWeb.setWebChromeClient(new WebChromeClient());
         loginWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return handleWebNavigation(view, request.getUrl().toString());
+            }
+
             @Override
             public void onPageCommitVisible(WebView view, String url) {
                 view.evaluateJavascript(TV_LOGIN_FIX_JS, null);
@@ -382,9 +552,82 @@ public class MainActivity extends ComponentActivity {
         if (web != null) web.requestFocus();
     }
 
+    /**
+     * Collects merged cookies across the stream URL, active page URL, and known TeleBox hosts
+     * so ExoPlayer can authenticate CDN requests that require WebView session cookies.
+     */
+    private String collectCookiesForPlayback(String mediaUrl, String pageUrl) {
+        CookieManager cm = CookieManager.getInstance();
+        cm.flush();
+        Map<String, String> merged = new LinkedHashMap<>();
+        String[] targets = {
+                mediaUrl,
+                pageUrl,
+                "https://www.linkbox.to",
+                "https://www.linkbox.zone",
+                "https://www.linkbox.cloud",
+                "https://www.telebox.online"
+        };
+        for (String target : targets) {
+            if (!isHttpUrl(target)) continue;
+            try {
+                String ck = cm.getCookie(target);
+                if (ck == null || ck.trim().isEmpty()) continue;
+                for (String pair : ck.split(";")) {
+                    String p = pair.trim();
+                    int eq = p.indexOf('=');
+                    if (eq > 0) {
+                        merged.put(p.substring(0, eq).trim(), p.substring(eq + 1).trim());
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : merged.entrySet()) {
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append('=').append(e.getValue());
+        }
+        return sb.toString();
+    }
+
+    private void deliverSniffedStream(final String mediaUrl, final String pageUrl) {
+        if (sniffDone || !isHttpUrl(mediaUrl)) return;
+        if (!MEDIA_PATTERN.matcher(mediaUrl).find() || SKIP_MEDIA_PATTERN.matcher(mediaUrl).find()) return;
+        sniffDone = true;
+
+        main.post(() -> {
+            if (!isAlive()) return;
+            String effectivePage = isHttpUrl(pageUrl) ? pageUrl : sniffLastPageUrl;
+            JSONObject headers = new JSONObject();
+            try {
+                String cookies = collectCookiesForPlayback(mediaUrl, effectivePage);
+                if (!cookies.isEmpty()) headers.put("Cookie", cookies);
+                if (isHttpUrl(effectivePage)) {
+                    headers.put("Referer", effectivePage);
+                    String origin = extractOrigin(effectivePage);
+                    if (origin != null) headers.put("Origin", origin);
+                }
+                headers.put("User-Agent", DESKTOP_UA);
+            } catch (Exception ignored) { }
+
+            hideSniff();
+            String js = "window.onSniffed && window.onSniffed("
+                    + JSONObject.quote(mediaUrl) + ","
+                    + JSONObject.quote(headers.toString()) + ","
+                    + JSONObject.quote(DESKTOP_UA) + ")";
+            evalJs(js);
+        });
+    }
+
     private void showSniff(String pageUrl) {
-        if (!isAlive() || sniffPanel != null || !isHttpUrl(pageUrl)) return;
+        if (!isAlive() || !isHttpUrl(pageUrl)) return;
+        if (sniffPanel != null) {
+            sniffLastPageUrl = pageUrl;
+            if (sniffWeb != null) sniffWeb.loadUrl(pageUrl);
+            return;
+        }
         sniffDone = false;
+        sniffLastPageUrl = pageUrl;
 
         sniffPanel = new LinearLayout(this);
         sniffPanel.setOrientation(LinearLayout.VERTICAL);
@@ -393,6 +636,7 @@ public class MainActivity extends ComponentActivity {
         LinearLayout bar = createOverlayBar(
                 getString(R.string.sniff_banner),
                 () -> {
+                    sniffDone = false;
                     if (sniffWeb != null) sniffWeb.reload();
                 },
                 this::hideSniff
@@ -401,21 +645,54 @@ public class MainActivity extends ComponentActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         sniffWeb = new WebView(this);
-        configureWebView(sniffWeb, false);
+        // Use Desktop Chrome UA inside sniffer to avoid aggressive linkbox:// mobile redirects
+        configureWebView(sniffWeb, true, DESKTOP_UA);
+        sniffWeb.setBackgroundColor(Color.parseColor("#0B0E14"));
         sniffWeb.setFocusable(true);
         sniffWeb.setFocusableInTouchMode(true);
+        sniffWeb.addJavascriptInterface(new SniffBridge(), "SniffBridge");
         sniffWeb.setWebChromeClient(new WebChromeClient());
         sniffWeb.setWebViewClient(new WebViewClient() {
             @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return handleWebNavigation(view, request.getUrl().toString());
+            }
+
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                if (isHttpUrl(url)) sniffLastPageUrl = url;
+                view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (isHttpUrl(url)) sniffLastPageUrl = url;
+                CookieManager.getInstance().flush();
+                view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    String failing = request.getUrl().toString();
+                    if (!isHttpUrl(failing)) {
+                        String converted = resolveCustomSchemeToHttps(failing, sniffLastPageUrl);
+                        if (converted != null && !converted.equals(sniffLastPageUrl)) {
+                            view.loadUrl(converted);
+                        } else if (isHttpUrl(sniffLastPageUrl)) {
+                            view.loadUrl(sniffLastPageUrl);
+                        }
+                    }
+                }
+            }
+
+            @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String u = request.getUrl().toString();
-                if (!sniffDone && MEDIA_PATTERN.matcher(u).find() && TELEBOX_HOST_PATTERN.matcher(u).find()) {
-                    sniffDone = true;
-                    main.post(() -> {
-                        if (!isAlive()) return;
-                        hideSniff();
-                        evalJs("window.onSniffed && window.onSniffed(" + JSONObject.quote(u) + ")");
-                    });
+                if (!sniffDone && isHttpUrl(u)
+                        && MEDIA_PATTERN.matcher(u).find()
+                        && !SKIP_MEDIA_PATTERN.matcher(u).find()) {
+                    deliverSniffedStream(u, sniffLastPageUrl);
                 }
                 return null;
             }
@@ -551,6 +828,14 @@ public class MainActivity extends ComponentActivity {
         } catch (Exception ignored) { }
     }
 
+    /** Dedicated minimal bridge for the sniffer WebView. */
+    final class SniffBridge {
+        @JavascriptInterface
+        public void reportMedia(String mediaUrl, String pageUrl) {
+            deliverSniffedStream(mediaUrl, pageUrl);
+        }
+    }
+
     /** Methods callable from index.html as window.Native.* */
     final class Bridge {
 
@@ -565,29 +850,52 @@ public class MainActivity extends ComponentActivity {
                 JSONObject res = new JSONObject();
                 HttpURLConnection c = null;
                 try {
+                    CookieManager cm = CookieManager.getInstance();
                     String current = url.trim();
                     for (int hop = 0; hop < 8; hop++) {
                         if (!isHttpUrl(current)) {
+                            String converted = resolveCustomSchemeToHttps(current, url);
+                            if (converted != null) {
+                                current = converted;
+                                continue;
+                            }
                             throw new IllegalArgumentException("Blocked redirect to non-HTTP URL");
                         }
                         c = (HttpURLConnection) new URL(current).openConnection();
                         c.setInstanceFollowRedirects(false);
                         c.setConnectTimeout(15_000);
                         c.setReadTimeout(20_000);
-                        c.setRequestProperty("User-Agent", UA);
+                        c.setRequestProperty("User-Agent", DESKTOP_UA);
                         c.setRequestProperty("Accept", "application/json, text/html, */*");
                         try {
-                            String ck = CookieManager.getInstance().getCookie(current);
+                            String ck = cm.getCookie(current);
                             if (ck != null && !ck.isEmpty()) {
                                 c.setRequestProperty("Cookie", ck);
                             }
                         } catch (Exception ignored) { }
+
                         int code = c.getResponseCode();
+                        // Sync Set-Cookie headers back into WebView CookieManager
+                        try {
+                            Map<String, List<String>> hdrs = c.getHeaderFields();
+                            if (hdrs != null) {
+                                List<String> setCookies = hdrs.get("Set-Cookie");
+                                if (setCookies == null) setCookies = hdrs.get("set-cookie");
+                                if (setCookies != null) {
+                                    for (String sc : setCookies) {
+                                        cm.setCookie(current, sc);
+                                    }
+                                    cm.flush();
+                                }
+                            }
+                        } catch (Exception ignored) { }
+
                         String loc = c.getHeaderField("Location");
                         if (code >= 300 && code < 400 && loc != null && !loc.isEmpty()) {
-                            current = new URL(new URL(current), loc).toString();
+                            String next = new URL(new URL(current), loc).toString();
                             c.disconnect();
                             c = null;
+                            current = next;
                             continue;
                         }
                         break;
@@ -627,7 +935,7 @@ public class MainActivity extends ComponentActivity {
                 Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
                 intent.putExtra(PlayerActivity.EXTRA_PLAYLIST_JSON, playlistJson == null ? "[]" : playlistJson);
                 intent.putExtra(PlayerActivity.EXTRA_START_INDEX, startIndex);
-                intent.putExtra(PlayerActivity.EXTRA_USER_AGENT, userAgent == null || userAgent.trim().isEmpty() ? UA : userAgent.trim());
+                intent.putExtra(PlayerActivity.EXTRA_USER_AGENT, userAgent == null || userAgent.trim().isEmpty() ? DESKTOP_UA : userAgent.trim());
                 intent.putExtra(PlayerActivity.EXTRA_HEADERS_JSON, headersJson == null ? "" : headersJson);
                 intent.putExtra(PlayerActivity.EXTRA_AUTOPLAY_NEXT, autoPlayNext);
                 startActivity(intent);
@@ -642,7 +950,7 @@ public class MainActivity extends ComponentActivity {
                 Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
                 intent.putExtra(PlayerActivity.EXTRA_URL, url.trim());
                 intent.putExtra(PlayerActivity.EXTRA_TITLE, title == null ? "" : title);
-                intent.putExtra(PlayerActivity.EXTRA_USER_AGENT, UA);
+                intent.putExtra(PlayerActivity.EXTRA_USER_AGENT, DESKTOP_UA);
                 startActivity(intent);
             });
         }
@@ -717,6 +1025,7 @@ public class MainActivity extends ComponentActivity {
                 CookieManager.getInstance().removeAllCookies(null);
                 CookieManager.getInstance().flush();
                 WebStorage.getInstance().deleteOrigin("https://www.linkbox.to");
+                WebStorage.getInstance().deleteOrigin("https://www.linkbox.zone");
             });
         }
 

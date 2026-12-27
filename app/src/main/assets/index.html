@@ -530,7 +530,7 @@
 (() => {
   "use strict";
   const DEFAULT_FOLDER_NAME = "Shared folder";
-  const UA_HOSTS = ["https://www.linkbox.to", "https://www.linkbox.cloud", "https://www.telebox.online"];
+  const UA_HOSTS = ["https://www.linkbox.to", "https://www.linkbox.zone", "https://www.linkbox.cloud", "https://www.telebox.online"];
   const VIDEO_EXT = /\.(mp4|mkv|avi|mov|webm|m4v|ts|flv|3gp|m3u8|mpd)$/i;
   const $ = (id) => document.getElementById(id);
 
@@ -764,7 +764,7 @@
       const main = Auth.token();
       const tokens = Auth.candidates();
       if (!main) info.needLogin = true;
-      const hosts = [...new Set([this.share.host, "https://www.linkbox.to"])];
+      const hosts = [...new Set([this.share.host, "https://www.linkbox.to", "https://www.linkbox.zone", "https://www.telebox.online"])];
       const tries = [];
       for (const t of tokens.length ? tokens : [{ k: "none", v: "" }]) {
         for (const h of hosts) {
@@ -773,6 +773,7 @@
       }
       for (const t of tokens) {
         tries.push({ t, url: "https://www.linkbox.to/api/open/file_detail?" + qs({ itemId: iid, token: t.v }) });
+        tries.push({ t, url: "https://www.linkbox.zone/api/open/file_detail?" + qs({ itemId: iid, token: t.v }) });
       }
       for (const tr of tries) {
         try {
@@ -1265,11 +1266,16 @@
           </details>
           <div class="modal-actions">
             <button class="btn" id="mSniff">Play via TeleBox site</button>
+            <button class="btn ghost" id="mRetryApi">Retry API</button>
             <button class="btn ghost" id="mCopyDbg">Copy details</button>
             <button class="btn ghost" id="mClose">Close</button>
           </div>`,
           (el, close) => {
             el.querySelector("#mClose").onclick = close;
+            el.querySelector("#mRetryApi").onclick = () => {
+              close();
+              launchItem(list, idx);
+            };
             el.querySelector("#mCopyDbg").onclick = () => {
               if (window.Native && Native.copy) Native.copy(dbg);
               else if (navigator.clipboard) navigator.clipboard.writeText(dbg);
@@ -1285,41 +1291,53 @@
     }
 
     closeModal();
-    openInPlayer(list, idx, url);
+    openInPlayer(list, idx, url, "", "");
   }
 
-  function openInPlayer(list, idx, resolvedUrl) {
-    // Build playlist entries for items that already carry direct URLs + guaranteed current item
+  function openInPlayer(list, idx, resolvedUrl, headersJson, userAgent) {
+    let parsedHeaders = null;
+    if (headersJson && typeof headersJson === "string") {
+      try { parsedHeaders = JSON.parse(headersJson); } catch (_) { parsedHeaders = null; }
+    }
     const entries = [];
     let startIdx = 0;
     list.forEach((entry, i) => {
       const u = i === idx ? resolvedUrl : findUrl(entry);
       if (!u) return;
       if (i === idx) startIdx = entries.length;
-      entries.push({
+      const item = {
         title: entry.name || "Video",
         url: u
-      });
+      };
+      if (i === idx && parsedHeaders) item.headers = parsedHeaders;
+      entries.push(item);
     });
     if (!entries.length) {
-      entries.push({ title: list[idx].name || "Video", url: resolvedUrl });
+      const single = { title: list[idx].name || "Video", url: resolvedUrl };
+      if (parsedHeaders) single.headers = parsedHeaders;
+      entries.push(single);
       startIdx = 0;
     }
 
     if (window.Native && Native.playVideo) {
-      Native.playVideo(JSON.stringify(entries), startIdx, "", "", !!state.autoplay);
+      Native.playVideo(
+        JSON.stringify(entries),
+        startIdx,
+        userAgent || "",
+        headersJson || "",
+        !!state.autoplay
+      );
       return;
     }
-    // Browser-only fallback player
     openWebPlayer(entries, startIdx);
   }
 
-  window.onSniffed = (url) => {
+  window.onSniffed = (url, headersJson, userAgent) => {
     if (!sniffTarget || !url) return;
     const { list, idx } = sniffTarget;
     sniffTarget = null;
     closeModal();
-    openInPlayer(list, idx, url);
+    openInPlayer(list, idx, url, headersJson || "", userAgent || "");
   };
 
   /* ---------- Browser-only fallback player ---------- */
