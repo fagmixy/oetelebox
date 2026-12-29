@@ -12,6 +12,11 @@
         android:name="android.hardware.touchscreen"
         android:required="false" />
 
+    <!-- Package visibility for direct VLC playback fallback (Android 11+) -->
+    <queries>
+        <package android:name="org.videolan.vlc" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:banner="@drawable/tv_banner"

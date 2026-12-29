@@ -112,7 +112,7 @@
             android:id="@+id/btnTracks"
             android:layout_width="wrap_content"
             android:layout_height="44dp"
-            android:layout_marginEnd="16dp"
+            android:layout_marginEnd="8dp"
             android:background="@drawable/tv_focus_btn"
             android:focusable="true"
             android:paddingStart="14dp"
@@ -120,6 +120,20 @@
             android:text="@string/action_tracks"
             android:textAllCaps="false"
             android:textColor="#F1F5F9"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnTopVlc"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginEnd="16dp"
+            android:background="@drawable/tv_focus_btn_primary"
+            android:focusable="true"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="@string/action_open_vlc"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
             android:textSize="13sp" />
 
         <TextClock
@@ -218,7 +232,7 @@
                 android:focusable="true"
                 android:paddingStart="20dp"
                 android:paddingEnd="20dp"
-                android:text="@string/action_external"
+                android:text="@string/action_open_vlc"
                 android:textAllCaps="false"
                 android:textColor="#F1F5F9"
                 android:textSize="15sp" />

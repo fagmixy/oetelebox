@@ -123,6 +123,7 @@ public class PlayerActivity extends ComponentActivity {
         btnTracks = findViewById(R.id.btnTracks);
 
         Button btnBack = findViewById(R.id.btnBack);
+        Button btnTopVlc = findViewById(R.id.btnTopVlc);
         Button btnExternal = findViewById(R.id.btnExternal);
         Button btnCopyLink = findViewById(R.id.btnCopyLink);
         Button btnErrorClose = findViewById(R.id.btnErrorClose);
@@ -138,6 +139,7 @@ public class PlayerActivity extends ComponentActivity {
             hideError();
             prepareCurrentItem();
         });
+        btnTopVlc.setOnClickListener(v -> openInExternalPlayer());
         btnExternal.setOnClickListener(v -> openInExternalPlayer());
         btnCopyLink.setOnClickListener(v -> copyCurrentLink());
 
@@ -411,6 +413,18 @@ public class PlayerActivity extends ComponentActivity {
         if (clean.endsWith(".mp4") || clean.endsWith(".m4v")) return MimeTypes.VIDEO_MP4;
         if (clean.endsWith(".mkv")) return MimeTypes.VIDEO_MATROSKA;
         if (clean.endsWith(".webm")) return MimeTypes.VIDEO_WEBM;
+        // Inspect query parameter `ht=` (e.g., extensionless CDN streams like /pool/pub/...&ht=video/mp4)
+        try {
+            String ht = Uri.parse(url).getQueryParameter("ht");
+            if (ht != null) {
+                String norm = ht.trim().toLowerCase(Locale.US);
+                if (norm.contains("mpegurl") || norm.contains("m3u8")) return MimeTypes.APPLICATION_M3U8;
+                if (norm.contains("dash")) return MimeTypes.APPLICATION_MPD;
+                if (norm.contains("matroska") || norm.contains("mkv")) return MimeTypes.VIDEO_MATROSKA;
+                if (norm.contains("webm")) return MimeTypes.VIDEO_WEBM;
+                if (norm.contains("mp4")) return MimeTypes.VIDEO_MP4;
+            }
+        } catch (Exception ignored) { }
         return null;
     }
 
@@ -548,11 +562,24 @@ public class PlayerActivity extends ComponentActivity {
         if (player != null) {
             player.pause();
         }
+        String mime = guessMimeType(entry.url);
+        if (mime == null) mime = "video/*";
+        Uri videoUri = Uri.parse(entry.url);
+        // 1) Try VLC directly
         try {
-            Intent i = new Intent(Intent.ACTION_VIEW);
-            i.setDataAndType(Uri.parse(entry.url), "video/*");
-            i.putExtra("title", entry.title);
-            startActivity(Intent.createChooser(i, getString(R.string.action_external)));
+            Intent vlc = new Intent(Intent.ACTION_VIEW);
+            vlc.setPackage("org.videolan.vlc");
+            vlc.setDataAndType(videoUri, mime);
+            vlc.putExtra("title", entry.title);
+            startActivity(vlc);
+            return;
+        } catch (Exception ignored) { }
+        // 2) Fallback to generic video player chooser
+        try {
+            Intent chooser = new Intent(Intent.ACTION_VIEW);
+            chooser.setDataAndType(videoUri, "video/*");
+            chooser.putExtra("title", entry.title);
+            startActivity(Intent.createChooser(chooser, getString(R.string.action_external)));
         } catch (Exception e) {
             Toast.makeText(this, R.string.no_external_player, Toast.LENGTH_SHORT).show();
         }

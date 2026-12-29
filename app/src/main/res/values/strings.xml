@@ -7,6 +7,7 @@
     <string name="action_prev">Prev</string>
     <string name="action_next">Next</string>
     <string name="action_tracks">Audio / Subs</string>
+    <string name="action_open_vlc">Open in VLC</string>
     <string name="action_external">Open external</string>
     <string name="action_copy_link">Copy link</string>
     <string name="login_banner">Sign in with your TeleBox account (use D-pad &amp; OK)</string>

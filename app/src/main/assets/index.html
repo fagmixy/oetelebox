@@ -530,7 +530,7 @@
 (() => {
   "use strict";
   const DEFAULT_FOLDER_NAME = "Shared folder";
-  const UA_HOSTS = ["https://www.linkbox.to", "https://www.linkbox.zone", "https://www.linkbox.cloud", "https://www.telebox.online"];
+  const UA_HOSTS = ["https://www.linkbox.to", "https://www.linkbox.zone", "https://lbx.zone", "https://www.linkbox.cloud", "https://www.telebox.online"];
   const VIDEO_EXT = /\.(mp4|mkv|avi|mov|webm|m4v|ts|flv|3gp|m3u8|mpd)$/i;
   const $ = (id) => document.getElementById(id);
 
@@ -764,7 +764,7 @@
       const main = Auth.token();
       const tokens = Auth.candidates();
       if (!main) info.needLogin = true;
-      const hosts = [...new Set([this.share.host, "https://www.linkbox.to", "https://www.linkbox.zone", "https://www.telebox.online"])];
+      const hosts = [...new Set([this.share.host, "https://www.linkbox.to", "https://www.linkbox.zone", "https://lbx.zone", "https://www.telebox.online"])];
       const tries = [];
       for (const t of tokens.length ? tokens : [{ k: "none", v: "" }]) {
         for (const h of hosts) {
@@ -811,7 +811,7 @@
 
   /* Extract real video links only */
   const IMAGE_RE = /avatar|x-image-process|eo-img|\/image\/|\.(jpe?g|png|webp|gif|svg|ico|bmp)(\?|#|$)/i;
-  const VIDEO_URL_RE = /\.(mp4|mkv|avi|mov|webm|m4v|ts|flv|3gp|m3u8|mpd)(\?|#|$)/i;
+  const VIDEO_URL_RE = /\.(mp4|mkv|avi|mov|webm|m4v|ts|flv|3gp|m3u8|mpd)(\?|#|$)|\/pool\/pub\/|[?&]ht=video(?:\/|%2f)|^https?:\/\/[^/]*nuplink[^/]*\/pool\//i;
   const VIDEO_KEY_RE = /^(url|play_?url|download_?url|video_?url|stream_?url|src|m3u8|hls|mpd|dash|link)$/i;
   const SKIP_KEY_RE = /cover|avatar|thumb|poster|icon|image|img|pic|photo|logo|banner/i;
   function findUrl(obj) {
@@ -829,7 +829,7 @@
       else if (!/^https?:\/\//i.test(u) && /^[a-z0-9.-]+\.[a-z]{2,}\/\S+\.(mp4|m3u8|mpd|mkv|webm|mov)/i.test(u)) u = "https://" + u;
       if (!/^https?:\/\//i.test(u) || IMAGE_RE.test(u)) return;
       const ext = VIDEO_URL_RE.test(u), byKey = VIDEO_KEY_RE.test(key || "");
-      if (ext || byKey) found.push({ u, score: /\.(m3u8|mpd)/i.test(u) ? 0 : ext ? 1 : 2 });
+      if (ext || byKey) found.push({ u, score: /\.(m3u8|mpd)/i.test(u) ? 0 : (/\/pool\/pub\/|[?&]ht=video/i.test(u) ? 1 : (ext ? 2 : 3)) });
     })(obj, "", 0);
     found.sort((a, b) => a.score - b.score);
     return found.length ? found[0].u : null;
@@ -1336,8 +1336,33 @@
     if (!sniffTarget || !url) return;
     const { list, idx } = sniffTarget;
     sniffTarget = null;
-    closeModal();
-    openInPlayer(list, idx, url, headersJson || "", userAgent || "");
+    const title = (list[idx] && list[idx].name) || "Video";
+    openModal(`
+      <h4>Stream captured</h4>
+      <p style="margin-bottom:8px">${esc(title)}</p>
+      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Signed CDN links (like <code>nuplink</code>) expire over time and may be tied to your current IP.</p>
+      <pre class="debug" style="max-height:90px">${esc(url)}</pre>
+      <div class="modal-actions">
+        <button class="btn" id="csExo">Play in ExoPlayer</button>
+        <button class="btn ghost" id="csVlc">Open in VLC</button>
+        <button class="btn ghost" id="csCopy">Copy link</button>
+        <button class="btn ghost" id="csClose">Close</button>
+      </div>`,
+      (el, close) => {
+        el.querySelector("#csExo").onclick = () => {
+          close();
+          openInPlayer(list, idx, url, headersJson || "", userAgent || "");
+        };
+        el.querySelector("#csVlc").onclick = () => {
+          if (window.Native && Native.openExternal) Native.openExternal(url, title);
+          else window.open(url);
+        };
+        el.querySelector("#csCopy").onclick = () => {
+          if (window.Native && Native.copy) Native.copy(url);
+          else if (navigator.clipboard) navigator.clipboard.writeText(url);
+        };
+        el.querySelector("#csClose").onclick = close;
+      }, "#csExo");
   };
 
   /* ---------- Browser-only fallback player ---------- */

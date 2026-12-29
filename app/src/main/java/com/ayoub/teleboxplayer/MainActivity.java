@@ -74,8 +74,11 @@ public class MainActivity extends ComponentActivity {
 
     private static final Pattern MEDIA_PATTERN = Pattern.compile(
             "\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DYNAMIC_MEDIA_PATTERN = Pattern.compile(
+            "(/pool/pub/|[?&]ht=video(?:/|%2f)|^https?://[^/]*nuplink[^/]*/pool/)",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern SKIP_MEDIA_PATTERN = Pattern.compile(
-            "\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|doubleclick|googlesyndication|analytics|avatar|thumb|poster",
+            "\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|doubleclick|googlesyndication|analytics|avatar|thumb|poster|x-image-process|eo-img|/image/",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern HTTP_LINK_PATTERN = Pattern.compile("https?://\\S+");
     private static final Pattern FALLBACK_URL_PATTERN = Pattern.compile(
@@ -138,8 +141,8 @@ public class MainActivity extends ComponentActivity {
             + "  (document.head||document.documentElement).appendChild(st);"
             + "}"
             + "if(window.__oeSniffHooked)return;window.__oeSniffHooked=true;"
-            + "var MEDIA_RE=/\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)/i;"
-            + "var SKIP_RE=/\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|avatar|thumb|poster|analytics/i;"
+            + "var MEDIA_RE=/\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)|\\/pool\\/pub\\/|[?&]ht=video(?:\\/|%2f)|^https?:\\/\\/[^/]*nuplink[^/]*\\/pool\\//i;"
+            + "var SKIP_RE=/\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|avatar|thumb|poster|analytics|x-image-process|eo-img|\\/image\\//i;"
             + "function report(u){try{if(!u||typeof u!=='string')return;"
             + "  if(u.indexOf('//')===0)u='https:'+u;"
             + "  if(/^https?:\\/\\//i.test(u)&&MEDIA_RE.test(u)&&!SKIP_RE.test(u)&&window.SniffBridge&&SniffBridge.reportMedia){"
@@ -565,6 +568,7 @@ public class MainActivity extends ComponentActivity {
                 pageUrl,
                 "https://www.linkbox.to",
                 "https://www.linkbox.zone",
+                "https://lbx.zone",
                 "https://www.linkbox.cloud",
                 "https://www.telebox.online"
         };
@@ -590,9 +594,14 @@ public class MainActivity extends ComponentActivity {
         return sb.toString();
     }
 
+    private boolean isCandidateMediaUrl(String url) {
+        if (!isHttpUrl(url)) return false;
+        if (SKIP_MEDIA_PATTERN.matcher(url).find()) return false;
+        return MEDIA_PATTERN.matcher(url).find() || DYNAMIC_MEDIA_PATTERN.matcher(url).find();
+    }
+
     private void deliverSniffedStream(final String mediaUrl, final String pageUrl) {
-        if (sniffDone || !isHttpUrl(mediaUrl)) return;
-        if (!MEDIA_PATTERN.matcher(mediaUrl).find() || SKIP_MEDIA_PATTERN.matcher(mediaUrl).find()) return;
+        if (sniffDone || !isCandidateMediaUrl(mediaUrl)) return;
         sniffDone = true;
 
         main.post(() -> {
@@ -689,9 +698,7 @@ public class MainActivity extends ComponentActivity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
                 String u = request.getUrl().toString();
-                if (!sniffDone && isHttpUrl(u)
-                        && MEDIA_PATTERN.matcher(u).find()
-                        && !SKIP_MEDIA_PATTERN.matcher(u).find()) {
+                if (!sniffDone && isCandidateMediaUrl(u)) {
                     deliverSniffedStream(u, sniffLastPageUrl);
                 }
                 return null;
@@ -960,11 +967,30 @@ public class MainActivity extends ComponentActivity {
             if (!isHttpUrl(url)) return;
             main.post(() -> {
                 if (!isAlive()) return;
+                Uri videoUri = Uri.parse(url.trim());
+                String safeTitle = title == null ? "" : title;
+                String mime = "video/*";
                 try {
-                    Intent i = new Intent(Intent.ACTION_VIEW);
-                    i.setDataAndType(Uri.parse(url.trim()), "video/*");
-                    i.putExtra("title", title == null ? "" : title);
-                    startActivity(Intent.createChooser(i, getString(R.string.action_external)));
+                    String ht = videoUri.getQueryParameter("ht");
+                    if (ht != null && ht.toLowerCase(Locale.US).contains("video/")) {
+                        mime = ht.trim().toLowerCase(Locale.US);
+                    }
+                } catch (Exception ignored) { }
+                // 1) Try VLC directly
+                try {
+                    Intent vlc = new Intent(Intent.ACTION_VIEW);
+                    vlc.setPackage("org.videolan.vlc");
+                    vlc.setDataAndType(videoUri, mime);
+                    vlc.putExtra("title", safeTitle);
+                    startActivity(vlc);
+                    return;
+                } catch (Exception ignored) { }
+                // 2) Fallback to generic video player chooser
+                try {
+                    Intent chooser = new Intent(Intent.ACTION_VIEW);
+                    chooser.setDataAndType(videoUri, "video/*");
+                    chooser.putExtra("title", safeTitle);
+                    startActivity(Intent.createChooser(chooser, getString(R.string.action_external)));
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this, R.string.no_external_player, Toast.LENGTH_SHORT).show();
                 }
