@@ -600,6 +600,13 @@ public class MainActivity extends ComponentActivity {
         return MEDIA_PATTERN.matcher(url).find() || DYNAMIC_MEDIA_PATTERN.matcher(url).find();
     }
 
+    private boolean isCatalogLink(String url) {
+        if (!isHttpUrl(url) || isCandidateMediaUrl(url)) return false;
+        String lower = url.toLowerCase(Locale.US);
+        return lower.matches("^https?://[^/]*(linkbox|telebox|lbx)\\.[^/]+/(i|s|d|f)/.*")
+                || lower.contains("sharetoken=");
+    }
+
     private void deliverSniffedStream(final String mediaUrl, final String pageUrl) {
         if (sniffDone || !isCandidateMediaUrl(mediaUrl)) return;
         sniffDone = true;
@@ -664,7 +671,12 @@ public class MainActivity extends ComponentActivity {
         sniffWeb.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return handleWebNavigation(view, request.getUrl().toString());
+                String u = request.getUrl().toString();
+                if (!sniffDone && isCandidateMediaUrl(u)) {
+                    deliverSniffedStream(u, sniffLastPageUrl);
+                    return true;
+                }
+                return handleWebNavigation(view, u);
             }
 
             @Override
@@ -967,7 +979,12 @@ public class MainActivity extends ComponentActivity {
             if (!isHttpUrl(url)) return;
             main.post(() -> {
                 if (!isAlive()) return;
-                Uri videoUri = Uri.parse(url.trim());
+                String trimmed = url.trim();
+                if (isCatalogLink(trimmed)) {
+                    Toast.makeText(MainActivity.this, R.string.msg_catalog_link_not_stream, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                Uri videoUri = Uri.parse(trimmed);
                 String safeTitle = title == null ? "" : title;
                 String mime = "video/*";
                 try {
@@ -984,7 +1001,9 @@ public class MainActivity extends ComponentActivity {
                     vlc.putExtra("title", safeTitle);
                     startActivity(vlc);
                     return;
-                } catch (Exception ignored) { }
+                } catch (Exception ignored) {
+                    Toast.makeText(MainActivity.this, R.string.msg_vlc_missing, Toast.LENGTH_SHORT).show();
+                }
                 // 2) Fallback to generic video player chooser
                 try {
                     Intent chooser = new Intent(Intent.ACTION_VIEW);

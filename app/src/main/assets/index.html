@@ -864,9 +864,22 @@
     searchOpen: false,
     autoplay: store.get("autoplay", true),
     autoTitle: store.get("autoTitle", true),
+    defaultPlayer: store.get("defaultPlayer", "ask"), // "ask" | "exo" | "vlc"
     activeShareName: DEFAULT_FOLDER_NAME
   };
   const main = $("main");
+
+  function isDirectStreamUrl(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return false;
+    return VIDEO_URL_RE.test(url) && !IMAGE_RE.test(url);
+  }
+  function isCatalogUrl(url) {
+    if (!url || !/^https?:\/\//i.test(url) || isDirectStreamUrl(url)) return false;
+    return /^https?:\/\/[^/]*(linkbox|telebox|lbx)\.[^/]+\/(i|s|d|f)\//i.test(url) || /sharetoken=/i.test(url);
+  }
+  function playerPrefLabel(mode) {
+    return mode === "exo" ? "ExoPlayer" : (mode === "vlc" ? "VLC" : "Ask every time");
+  }
 
   function getSaved() {
     const raw = store.get("shares", []);
@@ -927,6 +940,9 @@
               <span class="dot-sw${state.autoplay ? " on" : ""}"></span>
               <span>Autoplay next in ExoPlayer</span>
             </button>
+            <button type="button" class="chk-btn" id="prefPlayerBtn">
+              <span>Player: <b>${playerPrefLabel(state.defaultPlayer)}</b></span>
+            </button>
           </div>
         </form>
 
@@ -985,6 +1001,13 @@
       store.set("autoplay", state.autoplay);
       $("autoPlayBtn").setAttribute("aria-pressed", String(state.autoplay));
       $("autoPlayBtn").querySelector(".dot-sw").classList.toggle("on", state.autoplay);
+    };
+    $("prefPlayerBtn").onclick = () => {
+      const order = ["ask", "exo", "vlc"];
+      const next = order[(order.indexOf(state.defaultPlayer) + 1) % order.length];
+      state.defaultPlayer = next;
+      store.set("defaultPlayer", next);
+      $("prefPlayerBtn").innerHTML = `<span>Player: <b>${playerPrefLabel(next)}</b></span>`;
     };
     $("acctBtn").onclick = () => {
       if (Auth.token()) { Auth.logout(); Api.cache.clear(); renderHome(); }
@@ -1080,6 +1103,12 @@
 
   async function openShare(link, customName, tryAutoTitle) {
     link = (String(link).match(/https?:\/\/\S+/) || [String(link)])[0];
+    // If user pastes/shares a direct CDN stream URL (e.g., /pool/pub/...&ht=video/mp4), open Player Chooser directly
+    if (isDirectStreamUrl(link)) {
+      const title = (customName && customName.trim()) || "Direct stream";
+      showPlayerChooser([{ name: title, url: link }], 0, link, "", "", true);
+      return;
+    }
     const saved = getSaved();
     const existing = saved.find((s) => s.link === link);
     const initialName = (customName && customName.trim())
@@ -1258,14 +1287,15 @@
         const dbg = debug.join("\n\n") || "(no reply)";
         sniffTarget = { list, idx, mySeq };
         openModal(`
-          <h4>No direct stream returned</h4>
-          <p>Play it through the TeleBox website once — oetelebox will catch the stream and launch ExoPlayer automatically.</p>
+          <h4>Folder link — no direct stream yet</h4>
+          <p>The current link is a catalog/folder page, not a direct video file. Open it in the TeleBox site first so oetelebox can capture the stream for ExoPlayer or VLC.</p>
           <details style="margin-bottom:10px">
             <summary style="color:var(--dim);font-size:12.5px;cursor:pointer">Details</summary>
             <pre class="debug">${esc(dbg)}</pre>
           </details>
           <div class="modal-actions">
             <button class="btn" id="mSniff">Play via TeleBox site</button>
+            <button class="btn ghost" id="mVlcWarn">Open in VLC</button>
             <button class="btn ghost" id="mRetryApi">Retry API</button>
             <button class="btn ghost" id="mCopyDbg">Copy details</button>
             <button class="btn ghost" id="mClose">Close</button>
@@ -1275,6 +1305,11 @@
             el.querySelector("#mRetryApi").onclick = () => {
               close();
               launchItem(list, idx);
+            };
+            el.querySelector("#mVlcWarn").onclick = () => {
+              const msg = "This is a folder/page link. Press \"Play via TeleBox site\" first to capture the direct stream.";
+              if (window.Native && Native.toast) Native.toast(msg);
+              else alert(msg);
             };
             el.querySelector("#mCopyDbg").onclick = () => {
               if (window.Native && Native.copy) Native.copy(dbg);
@@ -1291,7 +1326,18 @@
     }
 
     closeModal();
-    openInPlayer(list, idx, url, "", "");
+    showPlayerChooser(list, idx, url, "", "", false);
+  }
+
+  function openInVlc(url, title) {
+    if (isCatalogUrl(url) || !isDirectStreamUrl(url)) {
+      const msg = "This is a folder/page link, not a direct video stream. Open it in TeleBox site first.";
+      if (window.Native && Native.toast) Native.toast(msg);
+      else alert(msg);
+      return;
+    }
+    if (window.Native && Native.openExternal) Native.openExternal(url, title);
+    else window.open(url);
   }
 
   function openInPlayer(list, idx, resolvedUrl, headersJson, userAgent) {
@@ -1332,37 +1378,72 @@
     openWebPlayer(entries, startIdx);
   }
 
-  window.onSniffed = (url, headersJson, userAgent) => {
-    if (!sniffTarget || !url) return;
-    const { list, idx } = sniffTarget;
-    sniffTarget = null;
+  function showPlayerChooser(list, idx, url, headersJson, userAgent, forceAsk) {
     const title = (list[idx] && list[idx].name) || "Video";
+    if (!forceAsk && state.defaultPlayer === "exo") {
+      openInPlayer(list, idx, url, headersJson, userAgent);
+      return;
+    }
+    if (!forceAsk && state.defaultPlayer === "vlc") {
+      openInVlc(url, title);
+      return;
+    }
+
+    let rememberChoice = false;
+    const canSniff = !!(Api.share && Api.share.link);
     openModal(`
-      <h4>Stream captured</h4>
-      <p style="margin-bottom:8px">${esc(title)}</p>
-      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Signed CDN links (like <code>nuplink</code>) expire over time and may be tied to your current IP.</p>
-      <pre class="debug" style="max-height:90px">${esc(url)}</pre>
+      <h4>Choose player</h4>
+      <p style="margin-bottom:6px">${esc(title)}</p>
+      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Signed CDN links (e.g. <code>nuplink</code>) expire over time and may be tied to your current IP.</p>
+      <pre class="debug" style="max-height:76px;margin-bottom:12px">${esc(url)}</pre>
+      <button type="button" class="chk-btn" id="csRemember" aria-pressed="false" style="margin-bottom:6px">
+        <span class="dot-sw"></span>
+        <span>Remember my choice</span>
+      </button>
       <div class="modal-actions">
-        <button class="btn" id="csExo">Play in ExoPlayer</button>
+        <button class="btn" id="csExo">ExoPlayer</button>
         <button class="btn ghost" id="csVlc">Open in VLC</button>
+        ${canSniff ? `<button class="btn ghost" id="csSite">Play via TeleBox site</button>` : ""}
         <button class="btn ghost" id="csCopy">Copy link</button>
         <button class="btn ghost" id="csClose">Close</button>
       </div>`,
       (el, close) => {
+        const remBtn = el.querySelector("#csRemember");
+        remBtn.onclick = () => {
+          rememberChoice = !rememberChoice;
+          remBtn.setAttribute("aria-pressed", String(rememberChoice));
+          remBtn.querySelector(".dot-sw").classList.toggle("on", rememberChoice);
+        };
         el.querySelector("#csExo").onclick = () => {
+          if (rememberChoice) { state.defaultPlayer = "exo"; store.set("defaultPlayer", "exo"); }
           close();
           openInPlayer(list, idx, url, headersJson || "", userAgent || "");
         };
         el.querySelector("#csVlc").onclick = () => {
-          if (window.Native && Native.openExternal) Native.openExternal(url, title);
-          else window.open(url);
+          if (rememberChoice) { state.defaultPlayer = "vlc"; store.set("defaultPlayer", "vlc"); }
+          openInVlc(url, title);
         };
+        if (canSniff) {
+          el.querySelector("#csSite").onclick = () => {
+            sniffTarget = { list, idx, mySeq: ++resolveSeq };
+            close();
+            if (window.Native && Native.sniff) Native.sniff(Api.share.link);
+            else window.open(Api.share.link);
+          };
+        }
         el.querySelector("#csCopy").onclick = () => {
           if (window.Native && Native.copy) Native.copy(url);
           else if (navigator.clipboard) navigator.clipboard.writeText(url);
         };
         el.querySelector("#csClose").onclick = close;
       }, "#csExo");
+  }
+
+  window.onSniffed = (url, headersJson, userAgent) => {
+    if (!sniffTarget || !url) return;
+    const { list, idx } = sniffTarget;
+    sniffTarget = null;
+    showPlayerChooser(list, idx, url, headersJson || "", userAgent || "", true);
   };
 
   /* ---------- Browser-only fallback player ---------- */

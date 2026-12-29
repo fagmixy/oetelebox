@@ -573,7 +573,9 @@ public class PlayerActivity extends ComponentActivity {
             vlc.putExtra("title", entry.title);
             startActivity(vlc);
             return;
-        } catch (Exception ignored) { }
+        } catch (Exception ignored) {
+            Toast.makeText(this, R.string.msg_vlc_missing, Toast.LENGTH_SHORT).show();
+        }
         // 2) Fallback to generic video player chooser
         try {
             Intent chooser = new Intent(Intent.ACTION_VIEW);
