@@ -444,9 +444,11 @@
     border-radius: 18px;
     padding: 24px;
     box-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+    overflow: hidden;
+    min-width: 0;
   }
-  .sheet h4 { margin: 0 0 8px; font-size: 19px; }
-  .sheet p { margin: 0 0 14px; color: var(--dim); font-size: 14px; }
+  .sheet h4 { margin: 0 0 8px; font-size: 19px; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
+  .sheet p { margin: 0 0 14px; color: var(--dim); font-size: 14px; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
   .modal-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
   .modal-actions .btn { flex: 1 1 130px; text-align: center; }
 
@@ -693,6 +695,42 @@
       }, "#mRetry");
   }
 
+  function openTokenModal(onSaved) {
+    const hasToken = !!Auth.token();
+    openModal(`
+      <h4>${hasToken ? "Update account token" : "Sign in with token"}</h4>
+      <p>Paste your TeleBox / LinkBox API token once. It is stored privately on this device only so you don't need to enter your email and password again.</p>
+      <input class="field" id="mTokInput" type="password" placeholder="Paste token here" autocomplete="off">
+      <div class="modal-actions">
+        <button class="btn" id="mTokSave">Save token</button>
+        <button class="btn ghost" id="mTokToggle">Show</button>
+        <button class="btn ghost" id="mTokCancel">Cancel</button>
+      </div>`,
+      (el, close) => {
+        const inp = el.querySelector("#mTokInput");
+        const tog = el.querySelector("#mTokToggle");
+        el.querySelector("#mTokCancel").onclick = close;
+        tog.onclick = () => {
+          const hidden = inp.type === "password";
+          inp.type = hidden ? "text" : "password";
+          tog.textContent = hidden ? "Hide" : "Show";
+        };
+        el.querySelector("#mTokSave").onclick = () => {
+          const t = inp.value.trim();
+          if (t.length < 8) {
+            if (window.Native && Native.toast) Native.toast("Please enter a valid token");
+            return;
+          }
+          Auth.set(t);
+          Api.cache.clear();
+          close();
+          if (window.Native && Native.toast) Native.toast("Token saved on device");
+          if (onSaved) onSaved(t);
+          else window.onLogin(t);
+        };
+      }, "#mTokInput");
+  }
+
   /* ---------- TeleBox / LinkBox API ---------- */
   const Api = {
     share: null,
@@ -767,18 +805,18 @@
       const main = Auth.token();
       const tokens = Auth.candidates();
       if (!main) info.needLogin = true;
-      const hosts = [...new Set([shareHost, "https://www.linkbox.to", "https://www.linkbox.zone", "https://lbx.zone", "https://www.telebox.online"].filter(Boolean))];
+      const apiHost = normalizeShareHost(shareHost);
+      const hosts = [...new Set([apiHost, "https://www.linkbox.to", "https://www.linkbox.zone", "https://www.telebox.online"].filter(Boolean))];
       const tries = [];
-      for (const t of tokens.length ? tokens : [{ k: "none", v: "" }]) {
+      const tokenList = tokens.length ? tokens : [{ k: "none", v: "" }];
+      for (const t of tokenList) {
         for (const h of hosts) {
           const ref = shareLink || (h + "/");
           tries.push({ t, h, ref, url: h + "/api/file/detail?" + qs({ itemId: iid, needUser: 1, needTpInfo: 1, shareToken, token: t.v }) });
-          tries.push({ t, h, ref, url: h + "/api/file/detail?" + qs({ itemId: iid, needUser: 0, needTpInfo: 1, shareToken, token: t.v }) });
+          if (t === tokenList[0]) {
+            tries.push({ t, h, ref, url: h + "/api/file/detail?" + qs({ itemId: iid, needUser: 0, needTpInfo: 1, shareToken, token: t.v }) });
+          }
         }
-      }
-      for (const t of tokens) {
-        tries.push({ t, h: "https://www.linkbox.to", ref: shareLink || "https://www.linkbox.to/", url: "https://www.linkbox.to/api/open/file_detail?" + qs({ itemId: iid, token: t.v }) });
-        tries.push({ t, h: "https://www.linkbox.zone", ref: shareLink || "https://www.linkbox.zone/", url: "https://www.linkbox.zone/api/open/file_detail?" + qs({ itemId: iid, token: t.v }) });
       }
       for (const tr of tries) {
         try {
@@ -991,17 +1029,20 @@
         </form>
 
         <h3>Account</h3>
-        <div class="row">
+        <div class="row" style="flex-wrap:wrap">
           <div class="row-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="${signedIn ? "#60A5FA" : "#94A3B8"}" stroke-width="2">
               <circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/>
             </svg>
           </div>
-          <div class="grow">
+          <div class="grow" style="min-width:160px">
             <div class="t">${signedIn ? "Signed in to TeleBox" : "Not signed in"}</div>
-            <div class="u">${signedIn ? "Ready to stream videos in ExoPlayer" : "Required by TeleBox to fetch direct video streams"}</div>
+            <div class="u">${signedIn ? "Token saved on this device" : "Sign in or paste your token once"}</div>
           </div>
-          <button class="btn ${signedIn ? "ghost" : ""}" id="acctBtn">${signedIn ? "Sign out" : "Sign in"}</button>
+          <div class="row-actions" style="flex-wrap:wrap">
+            <button type="button" class="btn ghost" id="tokBtn">${signedIn ? "Update token" : "Use token"}</button>
+            <button type="button" class="btn ${signedIn ? "ghost" : ""}" id="acctBtn">${signedIn ? "Sign out" : "Sign in"}</button>
+          </div>
         </div>
 
         ${saved.length ? `
@@ -1053,6 +1094,7 @@
       store.set("defaultPlayer", next);
       $("prefPlayerBtn").innerHTML = `<span>Player: <b>${playerPrefLabel(next)}</b></span>`;
     };
+    $("tokBtn").onclick = () => openTokenModal(() => renderHome());
     $("acctBtn").onclick = () => {
       if (Auth.token()) { Auth.logout(); Api.cache.clear(); renderHome(); }
       else { afterLogin = null; Auth.login(); }
@@ -1334,12 +1376,48 @@
     if (window.Native && Native.cancelExtract) Native.cancelExtract();
   }
 
+  function normalizeShareHost(h) {
+    const clean = String(h || "").replace(/\/+$/, "");
+    if (!clean || !/^https?:\/\//i.test(clean)) return "";
+    if (/^https?:\/\/(?:www\.)?lbx\.zone$/i.test(clean)) return "https://www.linkbox.zone";
+    return clean;
+  }
+
+  function buildExtractCandidates(it, overrideUrl) {
+    const item = it || {};
+    const iid = String(item.item_id || item.id || "").trim();
+    const shareHost = normalizeShareHost((Api.share && Api.share.host) || "");
+    const raw = [];
+    if (overrideUrl) raw.push(overrideUrl);
+    if (item.share_url) raw.push(item.share_url);
+    if (item.page_url) raw.push(item.page_url);
+    if (iid) {
+      if (shareHost) raw.push(shareHost + "/f-detail/" + encodeURIComponent(iid));
+      raw.push("https://www.linkbox.to/f-detail/" + encodeURIComponent(iid));
+      raw.push("https://www.linkbox.zone/f-detail/" + encodeURIComponent(iid));
+    }
+    if (Api.share && Api.share.link) raw.push(Api.share.link);
+    const out = [];
+    const seen = new Set();
+    for (const u of raw) {
+      const s = String(u || "").trim();
+      if (!/^https?:\/\//i.test(s) || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+    }
+    return out;
+  }
+
+  function getCurrentFolderNames() {
+    return (state.stack || []).slice(1).map(f => String((f && f.name) || "").trim()).filter(Boolean);
+  }
+
   function showExtractProgressModal(title, statusText) {
     openModal(`
-      <div style="text-align:center;padding:14px 0">
+      <div style="text-align:center;padding:14px 0;min-width:0;max-width:100%">
         <div class="spinner"></div>
         <h4 id="extractStageTitle">${esc(statusText)}</h4>
-        <p style="margin-bottom:0">${esc(title || "Video")}</p>
+        <p style="margin-bottom:0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;word-break:break-word">${esc(title || "Video")}</p>
       </div>
       <div class="modal-actions">
         <button class="btn ghost" id="cancelLoad">Cancel</button>
@@ -1357,9 +1435,18 @@
     if (el) el.textContent = text;
   }
 
-  function showExtractErrorModal(list, idx, forceAsk, reason, debugText, retryOverrideUrl) {
+  function showExtractErrorModal(list, idx, forceAsk, reason, debugText, retryOverrideUrl, meta) {
     const signedIn = !!Auth.token();
     const dbg = String(debugText || "").trim() || "(no details)";
+    const it = list[idx] || {};
+    const m = meta || {};
+    const candidates = Array.isArray(m.candidates) && m.candidates.length
+      ? m.candidates
+      : buildExtractCandidates(it, retryOverrideUrl);
+    const itemId = String(m.itemId || it.item_id || it.id || "");
+    const folderNames = Array.isArray(m.folderNames) ? m.folderNames : getCurrentFolderNames();
+    const peekUrl = candidates[0] || retryOverrideUrl || (Api.share && Api.share.link) || "";
+    const canShowPage = !!(peekUrl && window.Native && Native.showExtractPage);
     openModal(`
       <h4>Could not extract direct stream</h4>
       <p>${esc(reason || "The video link could not be resolved automatically. The link may have expired, require sign-in, or be DRM-protected.")}</p>
@@ -1369,6 +1456,8 @@
       </details>
       <div class="modal-actions">
         <button class="btn" id="mRetryApi">Retry</button>
+        ${canShowPage ? `<button class="btn ghost" id="mShowPage">Show page</button>` : ""}
+        ${!signedIn ? `<button class="btn ghost" id="mUseTok">Use token</button>` : ""}
         ${!signedIn ? `<button class="btn ghost" id="mLogin">Sign in</button>` : ""}
         <button class="btn ghost" id="mCopyDbg">Copy details</button>
         <button class="btn ghost" id="mClose">Close</button>
@@ -1378,17 +1467,44 @@
         el.querySelector("#mRetryApi").onclick = () => {
           close();
           if (retryOverrideUrl) {
-            window.onRequestReextract(retryOverrideUrl, (list[idx] && list[idx].name) || "Video");
+            window.onRequestReextract(retryOverrideUrl, it.name || "Video");
           } else {
             launchItem(list, idx, forceAsk);
           }
         };
+        const showPageBtn = el.querySelector("#mShowPage");
+        if (showPageBtn) {
+          showPageBtn.onclick = () => {
+            close();
+            sniffTarget = {
+              list, idx, mySeq: resolveSeq, forceAsk: !!forceAsk,
+              candidates, itemId, folderNames, pageUrl: peekUrl,
+              overrideRetryUrl: retryOverrideUrl || ""
+            };
+            Native.showExtractPage(
+              peekUrl,
+              itemId,
+              String(it.name || ""),
+              String((Api.share && Api.share.token) || ""),
+              JSON.stringify(folderNames)
+            );
+          };
+        }
+        const useTokBtn = el.querySelector("#mUseTok");
+        if (useTokBtn) {
+          useTokBtn.onclick = () => {
+            close();
+            openTokenModal(() => retryOverrideUrl
+              ? window.onRequestReextract(retryOverrideUrl, it.name || "Video")
+              : launchItem(list, idx, forceAsk));
+          };
+        }
         const loginBtn = el.querySelector("#mLogin");
         if (loginBtn) {
           loginBtn.onclick = () => {
             close();
             afterLogin = () => retryOverrideUrl
-              ? window.onRequestReextract(retryOverrideUrl, (list[idx] && list[idx].name) || "Video")
+              ? window.onRequestReextract(retryOverrideUrl, it.name || "Video")
               : launchItem(list, idx, forceAsk);
             Auth.login();
           };
@@ -1400,14 +1516,31 @@
       }, "#mRetryApi");
   }
 
-  function startSilentWebExtract(list, idx, forceAsk, pageUrl, itemId, debugLines) {
+  function startSilentWebExtract(list, idx, forceAsk, candidates, itemId, folderNames, debugLines, overrideRetryUrl) {
     const it = list[idx] || {};
-    sniffTarget = { list, idx, mySeq: resolveSeq, forceAsk: !!forceAsk, pageUrl };
+    const cands = Array.isArray(candidates) ? candidates.filter(u => /^https?:\/\//i.test(u)) : [];
+    if (!cands.length) return false;
+    const fNames = Array.isArray(folderNames) ? folderNames : [];
+    sniffTarget = {
+      list, idx, mySeq: resolveSeq, forceAsk: !!forceAsk,
+      candidates: cands, itemId: String(itemId || ""), folderNames: fNames,
+      pageUrl: cands[0], overrideRetryUrl: overrideRetryUrl || ""
+    };
     activeExtractDebug = Array.isArray(debugLines) ? debugLines.slice() : [];
     setExtractStage("Resolving stream in background…");
+    if (window.Native && Native.extractStreamList) {
+      Native.extractStreamList(
+        JSON.stringify(cands),
+        String(itemId || ""),
+        String(it.name || ""),
+        String((Api.share && Api.share.token) || ""),
+        JSON.stringify(fNames)
+      );
+      return true;
+    }
     if (window.Native && Native.extractStream) {
       Native.extractStream(
-        pageUrl,
+        cands[0],
         String(itemId || ""),
         String(it.name || ""),
         String((Api.share && Api.share.token) || "")
@@ -1431,20 +1564,18 @@
     if (mySeq !== resolveSeq) return;
 
     if (!url) {
-      const candidatePage = (it.share_url && /^https?:\/\//i.test(it.share_url) && it.share_url)
-        || (it.page_url && /^https?:\/\//i.test(it.page_url) && it.page_url)
-        || (Api.share && Api.share.link)
-        || "";
-      const itemId = it.item_id || it.id || "";
-      if (candidatePage && window.Native && Native.extractStream) {
-        startSilentWebExtract(list, idx, forceAsk, candidatePage, itemId, debug);
+      const candidates = buildExtractCandidates(it, "");
+      const itemId = String(it.item_id || it.id || "");
+      const folderNames = getCurrentFolderNames();
+      if (candidates.length && window.Native && (Native.extractStreamList || Native.extractStream)) {
+        startSilentWebExtract(list, idx, forceAsk, candidates, itemId, folderNames, debug, "");
         return;
       }
       const signedIn = !!Auth.token();
       const reason = (!signedIn || info.needLogin)
         ? "Sign-in is required (or expired) to extract this direct stream."
         : "No direct video stream was returned for this item.";
-      showExtractErrorModal(list, idx, forceAsk, reason, debug.join("\n\n"), "");
+      showExtractErrorModal(list, idx, forceAsk, reason, debug.join("\n\n"), "", { candidates, itemId, folderNames });
       return;
     }
 
@@ -1599,11 +1730,12 @@
         target.forceAsk,
         reason,
         dbgList.join("\n\n"),
-        target.overrideRetryUrl || ""
+        target.overrideRetryUrl || "",
+        { candidates: target.candidates || [], itemId: target.itemId || "", folderNames: target.folderNames || [] }
       );
       return;
     }
-    showExtractErrorModal([{ name: "Video" }], 0, false, reason, dbgList.join("\n\n"), "");
+    showExtractErrorModal([{ name: "Video" }], 0, false, reason, dbgList.join("\n\n"), "", null);
   };
 
   window.onRequestReextract = (pageUrl, title) => {
@@ -1612,11 +1744,9 @@
     const list = [{ name: (title && String(title).trim()) || "Video" }];
     activeExtractDebug = [];
     showExtractProgressModal(list[0].name, "Re-extracting stream in background…");
-    sniffTarget = { list, idx: 0, mySeq: resolveSeq, forceAsk: true, pageUrl, overrideRetryUrl: pageUrl };
-    if (window.Native && Native.extractStream) {
-      Native.extractStream(pageUrl, "", list[0].name, (Api.share && Api.share.token) || "");
-    } else {
-      showExtractErrorModal(list, 0, true, "Background extractor unavailable.", "", pageUrl);
+    const candidates = buildExtractCandidates(list[0], pageUrl);
+    if (!startSilentWebExtract(list, 0, true, candidates, "", [], [], pageUrl)) {
+      showExtractErrorModal(list, 0, true, "Background extractor unavailable.", "", pageUrl, { candidates, itemId: "", folderNames: [] });
     }
   };
 

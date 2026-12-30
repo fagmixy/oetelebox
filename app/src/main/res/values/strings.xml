@@ -13,6 +13,7 @@
     <string name="action_copy_link">Copy link</string>
     <string name="login_banner">Sign in with your TeleBox account (use D-pad &amp; OK)</string>
     <string name="sniff_banner">Resolving direct stream in background…</string>
+    <string name="peek_banner">Tap Play on the video — oetelebox will capture it automatically</string>
     <string name="tracks_dialog_title">Audio &amp; Subtitle Tracks</string>
     <string name="track_audio_section">Audio</string>
     <string name="track_subtitle_section">Subtitles</string>

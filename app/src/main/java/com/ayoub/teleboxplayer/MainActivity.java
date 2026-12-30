@@ -14,6 +14,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -45,6 +46,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLDecoder;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -74,7 +76,8 @@ public class MainActivity extends ComponentActivity {
 
     public static final String EXTRA_AUTO_EXTRACT_URL = "auto_extract_url";
     public static final String EXTRA_AUTO_EXTRACT_TITLE = "auto_extract_title";
-    private static final long SILENT_EXTRACT_TIMEOUT_MS = 25_000L;
+    private static final long SILENT_EXTRACT_MULTI_TIMEOUT_MS = 32_000L;
+    private static final long CANDIDATE_STALL_MS = 7_500L;
     private static final long AUTO_CLICK_INTERVAL_MS = 1_500L;
 
     private static final Pattern UNIVERSAL_MEDIA_EXT_PATTERN = Pattern.compile(
@@ -154,44 +157,102 @@ public class MainActivity extends ComponentActivity {
             + "  (document.head||document.documentElement).appendChild(st);"
             + "}"
             + "if(window.__oeSniffHooked)return;window.__oeSniffHooked=true;"
+            + "window.__oeJsonHits=window.__oeJsonHits||0;"
+            + "window.__oeLastApiPath=window.__oeLastApiPath||'';"
             + "var MEDIA_EXT_RE=/\\.(m3u8|mpd|mp4|m4v|mkv|avi|mov|webm|ts|flv)(\\?|#|$)/i;"
             + "var MEDIA_HINT_RE=/([?&](ht|type|mime|content[-_]?type)=video(?:\\/|%2f|[_-])|[?&]format=(m3u8|mp4|mpd|mkv|webm|flv|ts)|\\/(stream|play|video|hls|dash|live|pool\\/pub)\\/)/i;"
             + "var SKIP_EXT_RE=/\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|m?js|map|json|xml|txt|html?|php|aspx?|woff2?|ttf|otf|eot|pdf|zip|rar|7z|wasm)(\\?|#|$)/i;"
             + "var SKIP_AD_RE=/doubleclick|googlesyndication|adservice|adsystem|popads|analytics|tracking|pixel|beacon|telemetry|avatar|thumb|poster|cover|banner|logo|icon|sprite|x-image-process|eo-img|\\/image\\//i;"
             + "var SKIP_API_RE=/\\/api\\//i;"
             + "var VIDEO_MIME_RE=/^(video\\/|application\\/vnd\\.apple\\.mpegurl|application\\/x-mpegurl|application\\/dash\\+xml)/i;"
+            + "var VIDEO_KEY_RE=/^(url|play_?url|download_?url|down_?url|dlink|video_?url|stream_?url|file_?url|media_?url|origin_?url|src|m3u8|hls|mpd|dash|mp4|hd|sd|ld|play|link)$/i;"
+            + "var BASE_HOST_KEY_RE=/^(domain|host|cdn|cdn_?host|cdn_?url|base_?url|server|origin)$/i;"
+            + "var SKIP_KEY_RE=/cover|avatar|thumb|poster|icon|image|img|pic|photo|logo|banner/i;"
             + "function normUrl(u){if(!u||typeof u!=='string')return '';u=u.trim();if(u.indexOf('//')===0)return 'https:'+u;return u;}"
-            + "function report(raw,mime){try{"
+            + "function safeOrigin(u){try{var m=String(u||'').match(/^(https?:\\/\\/[^/]+)/i);return m?m[1]:location.origin;}catch(_){return location.origin;}}"
+            + "function safePath(u){try{return new URL(String(u||''),location.href).pathname||'';}catch(_){return String(u||'').split('?')[0].slice(0,80);}}"
+            + "function report(raw,mime,fromJson){try{"
             + "  var u=normUrl(raw);"
-            + "  if(!u||/^blob:/i.test(u)||!/^https?:\\/\\//i.test(u))return;"
+            + "  if(!u||/^blob:/i.test(u)||!/^https?:\\/\\//i.test(u))return false;"
             + "  var m=String(mime||'').split(';')[0].trim().toLowerCase();"
             + "  var mimeOk=VIDEO_MIME_RE.test(m);"
-            + "  if(SKIP_AD_RE.test(u))return;"
-            + "  if(!mimeOk&&(SKIP_EXT_RE.test(u)||SKIP_API_RE.test(u)))return;"
+            + "  if(SKIP_AD_RE.test(u))return false;"
+            + "  if(!mimeOk&&(SKIP_EXT_RE.test(u)||SKIP_API_RE.test(u)))return false;"
             + "  if(mimeOk||MEDIA_EXT_RE.test(u)||MEDIA_HINT_RE.test(u)){"
+            + "    if(fromJson)window.__oeJsonHits=(window.__oeJsonHits||0)+1;"
             + "    if(window.SniffBridge&&SniffBridge.reportMedia){"
             + "      SniffBridge.reportMedia(u,location.href,document.title||'',m);"
             + "    }"
+            + "    return true;"
             + "  }"
+            + "}catch(_){}return false;}"
+            + "function scanJsonForMedia(rawObj,fallbackBase){try{"
+            + "  var budget=450;var base=fallbackBase||location.origin;"
+            + "  function findBase(o,d){if(!o||typeof o!=='object'||d>5||budget<=0)return '';"
+            + "    for(var k in o){if(budget--<=0)return '';var v=o[k];"
+            + "      if(typeof v==='string'&&BASE_HOST_KEY_RE.test(k)&&/^(https?:)?\\/\\//i.test(v.trim())){return normUrl(v).replace(/\\/+$/,'');}"
+            + "      if(v&&typeof v==='object'){var r=findBase(v,d+1);if(r)return r;}}return '';}"
+            + "  var detected=findBase(rawObj,0);if(detected)base=detected;"
+            + "  budget=450;"
+            + "  function walk(o,d,pkey){if(o==null||d>8||budget--<=0)return;"
+            + "    if(typeof o==='string'){var s=o.trim();if(!s||s.length>4096)return;"
+            + "      if(SKIP_KEY_RE.test(pkey||''))return;"
+            + "      var cand=s;"
+            + "      if(cand.indexOf('//')===0)cand='https:'+cand;"
+            + "      else if(cand.charAt(0)==='/'&&(MEDIA_EXT_RE.test(cand)||MEDIA_HINT_RE.test(cand)))cand=base+cand;"
+            + "      if(/^https?:\\/\\//i.test(cand)&&(VIDEO_KEY_RE.test(pkey||'')||MEDIA_EXT_RE.test(cand)||MEDIA_HINT_RE.test(cand))){"
+            + "        report(cand,'',true);}"
+            + "      return;}"
+            + "    if(Array.isArray(o)){for(var i=0;i<o.length&&i<100;i++)walk(o[i],d+1,pkey);return;}"
+            + "    if(typeof o==='object'){for(var k in o){if(SKIP_KEY_RE.test(k))continue;walk(o[k],d+1,k);}}}"
+            + "  walk(rawObj,0,'');"
+            + "}catch(_){}}"
+            + "function tryScanJsonText(txt,reqUrl){try{"
+            + "  if(!txt||typeof txt!=='string'||txt.length>1500000)return;"
+            + "  var t=txt.trim();if(!t||(t.charAt(0)!=='{'&&t.charAt(0)!=='['))return;"
+            + "  window.__oeLastApiPath=safePath(reqUrl);"
+            + "  var obj=JSON.parse(t);"
+            + "  scanJsonForMedia(obj,safeOrigin(reqUrl));"
             + "}catch(_){}}"
             + "var origOpen=window.open;"
             + "window.open=function(u){try{if(typeof u==='string'&&!/^https?:\\/\\//i.test(u)&&!u.startsWith('/'))return null;}catch(_){}"
             + "  return origOpen?origOpen.apply(window,arguments):null;};"
             + "if(window.fetch){var origFetch=window.fetch;window.fetch=function(input){"
-            + "  var u='';try{u=typeof input==='string'?input:(input&&input.url)||'';report(u,'');}catch(_){}"
+            + "  var u='';try{u=typeof input==='string'?input:(input&&input.url)||'';report(u,'',false);}catch(_){}"
             + "  var p=origFetch.apply(this,arguments);"
-            + "  try{if(p&&p.then){p.then(function(res){try{var ct=res&&res.headers&&res.headers.get('content-type');if(ct)report((res&&res.url)||u,ct);}catch(_){}}).catch(function(){});}}catch(_){}"
+            + "  try{if(p&&p.then){p.then(function(res){try{"
+            + "    if(!res)return;var ru=res.url||u;"
+            + "    var ct=(res.headers&&res.headers.get('content-type'))||'';"
+            + "    if(ct)report(ru,ct,false);"
+            + "    if(res.ok&&/json/i.test(ct)&&res.clone){"
+            + "      res.clone().text().then(function(txt){tryScanJsonText(txt,ru);}).catch(function(){});"
+            + "    }"
+            + "  }catch(_){}}).catch(function(){});}}catch(_){}"
             + "  return p;};}"
             + "if(window.XMLHttpRequest){"
             + "  var origXhrOpen=XMLHttpRequest.prototype.open;"
             + "  var origXhrSend=XMLHttpRequest.prototype.send;"
-            + "  XMLHttpRequest.prototype.open=function(m,u){try{this.__oeUrl=String(u||'');report(this.__oeUrl,'');}catch(_){}return origXhrOpen.apply(this,arguments);};"
-            + "  XMLHttpRequest.prototype.send=function(){try{var self=this;this.addEventListener('readystatechange',function(){try{if(self.readyState>=2){var ct=self.getResponseHeader('content-type');if(ct)report(self.responseURL||self.__oeUrl,ct);}}catch(_){}});this.addEventListener('load',function(){try{var ct=self.getResponseHeader('content-type');if(ct)report(self.responseURL||self.__oeUrl,ct);}catch(_){}});}catch(_){}return origXhrSend.apply(this,arguments);};"
+            + "  XMLHttpRequest.prototype.open=function(m,u){try{this.__oeUrl=String(u||'');report(this.__oeUrl,'',false);}catch(_){}return origXhrOpen.apply(this,arguments);};"
+            + "  XMLHttpRequest.prototype.send=function(){try{var self=this;"
+            + "    this.addEventListener('readystatechange',function(){try{if(self.readyState>=2){var ct=self.getResponseHeader('content-type');if(ct)report(self.responseURL||self.__oeUrl,ct,false);}}catch(_){}});"
+            + "    this.addEventListener('load',function(){try{"
+            + "      var ru=self.responseURL||self.__oeUrl;"
+            + "      var ct=self.getResponseHeader('content-type')||'';"
+            + "      if(ct)report(ru,ct,false);"
+            + "      if(/json/i.test(ct)){"
+            + "        if((!self.responseType||self.responseType==='text')&&self.responseText&&self.responseText.length<1500000){"
+            + "          tryScanJsonText(self.responseText,ru);"
+            + "        }else if(self.responseType==='json'&&self.response){"
+            + "          window.__oeLastApiPath=safePath(ru);"
+            + "          scanJsonForMedia(self.response,safeOrigin(ru));"
+            + "        }"
+            + "      }"
+            + "    }catch(_){}});}catch(_){}return origXhrSend.apply(this,arguments);};"
             + "}"
             + "if(window.HTMLMediaElement){var origPlay=HTMLMediaElement.prototype.play;"
-            + "  HTMLMediaElement.prototype.play=function(){try{report(this.currentSrc||this.src,'');var srcEl=this.querySelector&&this.querySelector('source[src]');if(srcEl)report(srcEl.src,srcEl.type||'');}catch(_){}"
+            + "  HTMLMediaElement.prototype.play=function(){try{report(this.currentSrc||this.src,'',false);var srcEl=this.querySelector&&this.querySelector('source[src]');if(srcEl)report(srcEl.src,srcEl.type||'',false);}catch(_){}"
             + "  return origPlay.apply(this,arguments);};}"
-            + "setInterval(function(){try{document.querySelectorAll('video,source').forEach(function(el){report(el.currentSrc||el.src,el.type||'');});}catch(_){}},1200);"
+            + "setInterval(function(){try{document.querySelectorAll('video,source').forEach(function(el){report(el.currentSrc||el.src,el.type||'',false);});}catch(_){}},1200);"
             + "}catch(e){}})()";
 
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -203,8 +264,16 @@ public class MainActivity extends ComponentActivity {
     private WebChromeClient.CustomViewCallback customCallback;
     private LinearLayout loginPanel;
     private WebView loginWeb;
+    private LinearLayout peekPanel;
+    private WebView peekWeb;
+    private volatile boolean peekActive;
     private WebView hiddenExtractWeb;
     private volatile boolean extractDone;
+    private final List<String> extractCandidates = new ArrayList<>();
+    private volatile int extractCandidateIndex = 0;
+    private volatile long extractCandidateStartedAt = 0L;
+    private volatile String extractFolderNamesJson = "[]";
+    private volatile String extractShareToken = "";
     private volatile String extractLastPageUrl = "";
     private volatile String extractTargetTitle = "";
     private volatile String extractTargetItemId = "";
@@ -217,8 +286,11 @@ public class MainActivity extends ComponentActivity {
 
     private final Runnable extractTimeoutRunnable = () -> {
         if (!isAlive() || extractDone || hiddenExtractWeb == null) return;
-        String diag = "Timed out after " + (SILENT_EXTRACT_TIMEOUT_MS / 1000) + "s"
-                + " (ticks=" + extractTickCount
+        int tried = Math.min(extractCandidates.size(), extractCandidateIndex + 1);
+        int total = Math.max(1, extractCandidates.size());
+        String diag = "Timed out after " + (SILENT_EXTRACT_MULTI_TIMEOUT_MS / 1000) + "s"
+                + " (tried=" + tried + "/" + total
+                + ", ticks=" + extractTickCount
                 + (extractLastDiag.isEmpty() ? "" : ", " + extractLastDiag)
                 + ")";
         stopSilentExtract();
@@ -232,10 +304,37 @@ public class MainActivity extends ComponentActivity {
         public void run() {
             if (!isAlive() || extractDone || hiddenExtractWeb == null) return;
             extractTickCount++;
-            String js = buildAutoClickJs(extractTargetTitle, extractTargetItemId);
+            final long gen = extractGen;
+            final int candIdx = extractCandidateIndex;
+            final String requestedUrl = (candIdx >= 0 && candIdx < extractCandidates.size())
+                    ? extractCandidates.get(candIdx) : extractLastPageUrl;
+            String js = buildAutoClickJs(extractTargetTitle, extractTargetItemId, extractFolderNamesJson);
             hiddenExtractWeb.evaluateJavascript(js, value -> {
-                if (value != null && !"null".equals(value) && !value.isEmpty()) {
-                    extractLastDiag = "js=" + value;
+                if (!isAlive() || extractDone || gen != extractGen || candIdx != extractCandidateIndex) return;
+                String unquoted = "";
+                try {
+                    if (value != null && !"null".equals(value)) {
+                        unquoted = new JSONArray("[" + value + "]").getString(0);
+                    }
+                } catch (Exception ignored) {
+                    unquoted = value == null ? "" : value;
+                }
+                if (!unquoted.isEmpty()) {
+                    extractLastDiag = "c" + (candIdx + 1) + "=" + unquoted;
+                }
+                long elapsed = SystemClock.elapsedRealtime() - extractCandidateStartedAt;
+                boolean hasNext = (candIdx + 1) < extractCandidates.size();
+                if (hasNext && elapsed >= CANDIDATE_STALL_MS) {
+                    boolean noVideo = unquoted.contains("|v=0|") && unquoted.contains("|json=0|");
+                    boolean complete = unquoted.contains("|rs=complete|");
+                    boolean redirectedRoot = requestedUrl.contains("/f-detail/")
+                            && unquoted.startsWith("path=/|");
+                    if (redirectedRoot
+                            || (complete && noVideo && unquoted.contains("|item=0|"))
+                            || (noVideo && elapsed >= CANDIDATE_STALL_MS + 3_500L)) {
+                        advanceToNextCandidate(redirectedRoot ? "redirected_root" : "stall");
+                        return;
+                    }
                 }
             });
             main.postDelayed(this, AUTO_CLICK_INTERVAL_MS);
@@ -744,6 +843,7 @@ public class MainActivity extends ComponentActivity {
             } catch (Exception ignored) { }
 
             stopSilentExtract();
+            hidePeek();
             String js = "window.onSniffed && window.onSniffed("
                     + JSONObject.quote(mediaUrl) + ","
                     + JSONObject.quote(headers.toString()) + ","
@@ -755,70 +855,148 @@ public class MainActivity extends ComponentActivity {
     }
 
     /**
-     * Builds the injected script that silently dismisses popups, selects the target movie
-     * inside a folder page when present, and triggers Play so Chromium requests the real CDN stream.
+     * Builds the injected script that silently dismisses popups, navigates nested folders,
+     * selects the target movie with full pointer/mouse events, and triggers Play.
      */
-    private String buildAutoClickJs(String targetTitle, String targetItemId) {
+    private String buildAutoClickJs(String targetTitle, String targetItemId, String folderNamesJson) {
         String safeTitle = JSONObject.quote(targetTitle == null ? "" : targetTitle.trim());
         String safeId = JSONObject.quote(targetItemId == null ? "" : targetItemId.trim());
+        String safeFolders = (folderNamesJson == null || folderNamesJson.trim().isEmpty())
+                ? "[]" : folderNamesJson.trim();
         return "(function(){try{"
-                + "var targetTitle=" + safeTitle + ".toLowerCase();"
+                + "var targetTitle=" + safeTitle + ";"
                 + "var targetId=" + safeId + ";"
+                + "var folders=" + safeFolders + ";"
+                + "if(!Array.isArray(folders))folders=[];"
+                + "window.__oeFolderIdx=window.__oeFolderIdx||0;"
+                + "function norm(s){s=String(s||'').replace(/\\.(mp4|m4v|mkv|avi|mov|webm|ts|flv|3gp|m3u8|mpd)$/i,'');"
+                + "  try{s=s.replace(/[^\\p{L}\\p{N}]+/gu,' ');}catch(_){s=s.replace(/[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]/g,' ').replace(/[_\\.\\-\\W]+/g,' ');}"
+                + "  return s.replace(/\\s+/g,' ').trim().toLowerCase();}"
                 + "function vis(el){if(!el)return false;var r=el.getBoundingClientRect();return r.width>6&&r.height>6;}"
-                + "function txt(el){return ((el&&el.innerText)||'').replace(/\\s+/g,' ').trim().toLowerCase();}"
+                + "function txt(el){return ((el&&el.innerText)||'').replace(/\\s+/g,' ').trim();}"
+                + "function smartClick(el){if(!el)return;try{el.scrollIntoView({block:'center'});}catch(_){}"
+                + "  try{var opts={bubbles:true,cancelable:true,view:window};"
+                + "    if(window.PointerEvent){el.dispatchEvent(new PointerEvent('pointerdown',opts));el.dispatchEvent(new PointerEvent('pointerup',opts));}"
+                + "    el.dispatchEvent(new MouseEvent('mousedown',opts));el.dispatchEvent(new MouseEvent('mouseup',opts));"
+                + "  }catch(_){}try{el.click();}catch(_){}}"
+                + "function diag(btn){"
+                + "  var p='';try{p=location.pathname||'/';}catch(_){p='/';}"
+                + "  var dt=String(document.title||'').replace(/[|\\r\\n]+/g,' ').trim().slice(0,36);"
+                + "  var vs=document.querySelectorAll('video').length;"
+                + "  return 'path='+p+'|title='+dt+'|rs='+document.readyState+'|v='+vs"
+                + "    +'|f='+(window.__oeFolderIdx||0)+'/'+folders.length"
+                + "    +'|item='+(window.__oeItemClicked?'1':'0')"
+                + "    +'|json='+(window.__oeJsonHits||0)"
+                + "    +(window.__oeLastApiPath?'|api='+window.__oeLastApiPath:'')"
+                + "    +'|btn='+btn;}"
                 + "var dismiss=document.querySelectorAll('button,[role=\"button\"],a,[class*=\"close\" i],[aria-label*=\"close\" i]');"
-                + "for(var i=0;i<dismiss.length;i++){var d=dismiss[i];if(!vis(d))continue;var t=txt(d);"
+                + "for(var i=0;i<dismiss.length;i++){var d=dismiss[i];if(!vis(d))continue;var t=txt(d).toLowerCase();"
                 + "  var ar=((d.getAttribute('aria-label')||'')+' '+(d.className||'')).toLowerCase();"
                 + "  if(/^(close|later|skip|no thanks|not now|dismiss|got it|accept|accept all|continue in browser|watch in browser|stay on web|×|✕)$/.test(t)"
                 + "     ||(/close/.test(ar)&&/modal|popup|dialog|banner|overlay|app/.test(ar))){"
-                + "    try{d.click();return 'dismissed';}catch(_){}}}"
-                + "if(!window.__oeItemClicked&&(targetId||targetTitle)){"
-                + "  var normTarget=targetTitle.replace(/\\.[a-z0-9]{2,4}$/,'').replace(/[_\\.\\-]+/g,' ').trim();"
+                + "    smartClick(d);return diag('dismiss');}}"
+                + "var onDetail=false;try{onDetail=/\\/f-detail\\//i.test(location.pathname||'');}catch(_){}"
+                + "var folderWaitDone=!window.__oeFolderClickedAt||(Date.now()-window.__oeFolderClickedAt>1200);"
+                + "if(!onDetail&&window.__oeFolderIdx<folders.length&&folderWaitDone){"
+                + "  var fNorm=norm(folders[window.__oeFolderIdx]);"
+                + "  if(fNorm.length>=2){"
+                + "    var fItems=document.querySelectorAll('a,button,[role=\"button\"],[data-id],[class*=\"folder\" i],[class*=\"item\" i],[class*=\"card\" i],[class*=\"row\" i],li,tr');"
+                + "    var fBest=null,fScore=0;"
+                + "    for(var fi=0;fi<fItems.length;fi++){var fel=fItems[fi];if(!vis(fel))continue;"
+                + "      var fRaw=txt(fel);if(fRaw.length>180)continue;var feNorm=norm(fRaw);if(!feNorm)continue;"
+                + "      var fs=0;if(feNorm===fNorm)fs=90;else if(feNorm.indexOf(fNorm)>=0)fs=70-Math.min(20,Math.floor(feNorm.length/15));"
+                + "      else if(fNorm.length>=5&&feNorm.length>=5&&fNorm.indexOf(feNorm)>=0)fs=45;"
+                + "      if(fs>fScore){fScore=fs;fBest=fel;}}"
+                + "    if(fBest&&fScore>=45){window.__oeFolderIdx++;window.__oeFolderClickedAt=Date.now();smartClick(fBest);return diag('folder:'+window.__oeFolderIdx);}}"
+                + "  else{window.__oeFolderIdx++;}}"
+                + "if(!onDetail&&!window.__oeItemClicked&&folderWaitDone&&(targetId||targetTitle)){"
+                + "  var normTarget=norm(targetTitle);"
                 + "  var items=document.querySelectorAll('a,button,[role=\"button\"],[data-id],[data-item-id],[class*=\"item\" i],[class*=\"file\" i],[class*=\"card\" i],[class*=\"row\" i],li,tr');"
                 + "  var best=null,bestScore=0;"
                 + "  for(var j=0;j<items.length;j++){var el=items[j];if(!vis(el))continue;"
-                + "    var s=0;var rawTxt=txt(el);if(rawTxt.length>220)continue;"
+                + "    var s=0;var rawTxt=txt(el);if(rawTxt.length>240)continue;"
                 + "    var href=el.getAttribute('href')||'';"
                 + "    var did=el.getAttribute('data-id')||el.getAttribute('data-item-id')||'';"
                 + "    if(targetId&&(did===targetId||href.indexOf(targetId)>=0))s=100;"
                 + "    else if(normTarget&&normTarget.length>=3){"
-                + "      var normEl=rawTxt.replace(/\\.[a-z0-9]{2,4}$/,'').replace(/[_\\.\\-]+/g,' ').trim();"
+                + "      var normEl=norm(rawTxt);"
                 + "      if(normEl===normTarget)s=90;"
                 + "      else if(normEl.indexOf(normTarget)>=0)s=70-Math.min(20,Math.floor(normEl.length/15));"
                 + "      else if(normTarget.length>=6&&normEl.length>=6&&normTarget.indexOf(normEl)>=0)s=45;}"
                 + "    if(s>bestScore){bestScore=s;best=el;}}"
-                + "  if(best&&bestScore>=45){window.__oeItemClicked=true;window.__oeItemClickedAt=Date.now();"
-                + "    try{best.scrollIntoView({block:'center'});best.click();return 'clicked_item:'+bestScore;}catch(_){}}}"
+                + "  if(best&&bestScore>=45){window.__oeItemClicked=true;window.__oeItemClickedAt=Date.now();smartClick(best);return diag('item:'+bestScore);}}"
                 + "var videos=document.querySelectorAll('video');"
                 + "for(var v=0;v<videos.length;v++){try{videos[v].muted=true;videos[v].play().catch(function(){});}catch(_){}}"
-                + "if(videos.length>0)return 'video_play_called';"
+                + "if(videos.length>0)return diag('video_play');"
                 + "var waitDone=!window.__oeItemClickedAt||(Date.now()-window.__oeItemClickedAt>1200);"
                 + "if(waitDone){"
                 + "  var playBtns=document.querySelectorAll('.vjs-big-play-button,.plyr__control--overlaid,[class*=\"play-btn\" i],[class*=\"btn-play\" i],[class*=\"playbtn\" i],[aria-label*=\"play\" i],button,[role=\"button\"],a');"
                 + "  for(var p=0;p<playBtns.length;p++){var pb=playBtns[p];if(!vis(pb))continue;"
-                + "    var pt=txt(pb);var pa=((pb.getAttribute('aria-label')||'')+' '+(pb.className||'')).toLowerCase();"
+                + "    var pt=txt(pb).toLowerCase();var pa=((pb.getAttribute('aria-label')||'')+' '+(pb.className||'')).toLowerCase();"
                 + "    if(/vjs-big-play|plyr__control--overlaid|play-btn|btn-play|playbtn/.test(pa)"
                 + "       ||/^play(\\s+video|\\s+now)?$|^watch(\\s+now|\\s+online)?$/.test(pt)"
                 + "       ||(/\\bplay\\b/.test(pa)&&pt.length<24)){"
-                + "      try{pb.click();return 'clicked_play';}catch(_){}}}}"
-                + "return 'waiting:'+document.readyState+':v='+videos.length;"
+                + "      smartClick(pb);return diag('play_btn');}}}"
+                + "return diag('none');"
                 + "}catch(e){return 'err:'+String(e);}})()";
     }
 
-    /**
-     * Runs a headless/invisible WebView behind the TV UI to automatically navigate to the movie,
-     * click Play, and intercept the fresh signed CDN stream without showing the website.
-     */
+    private void advanceToNextCandidate(String why) {
+        if (!isAlive() || extractDone || hiddenExtractWeb == null) return;
+        int nextIdx = extractCandidateIndex + 1;
+        if (nextIdx >= extractCandidates.size()) return;
+        extractCandidateIndex = nextIdx;
+        extractCandidateStartedAt = SystemClock.elapsedRealtime();
+        String nextUrl = extractCandidates.get(nextIdx);
+        extractLastPageUrl = nextUrl;
+        extractLastDiag = "switched_to_c" + (nextIdx + 1) + "(" + why + ")";
+        hiddenExtractWeb.stopLoading();
+        hiddenExtractWeb.loadUrl(nextUrl);
+    }
+
     private void startSilentExtract(String pageUrl, String itemId, String itemName, String shareToken) {
-        if (!isAlive() || !isHttpUrl(pageUrl)) return;
+        JSONArray arr = new JSONArray();
+        if (isHttpUrl(pageUrl)) arr.put(pageUrl.trim());
+        startSilentExtractList(arr.toString(), itemId, itemName, shareToken, "[]");
+    }
+
+    /**
+     * Runs a headless/invisible WebView behind the UI to load ordered candidate URLs
+     * (/f-detail/<itemId> first, then share page fallback with subfolder navigation)
+     * and intercept fresh signed CDN streams or JSON API media URLs.
+     */
+    private void startSilentExtractList(String candidatesJson, String itemId, String itemName,
+                                        String shareToken, String folderNamesJson) {
+        if (!isAlive()) return;
+        List<String> parsed = new ArrayList<>();
+        try {
+            JSONArray arr = new JSONArray(candidatesJson == null ? "[]" : candidatesJson);
+            for (int i = 0; i < arr.length(); i++) {
+                String u = arr.optString(i, "").trim();
+                if (isHttpUrl(u) && !parsed.contains(u)) {
+                    parsed.add(u);
+                }
+            }
+        } catch (Exception ignored) { }
+        if (parsed.isEmpty()) return;
+
         stopSilentExtract();
+        hidePeek();
 
         extractGen++;
+        final long myGen = extractGen;
         extractDone = false;
-        extractLastPageUrl = pageUrl.trim();
+        extractCandidates.clear();
+        extractCandidates.addAll(parsed);
+        extractCandidateIndex = 0;
+        extractCandidateStartedAt = SystemClock.elapsedRealtime();
+        extractLastPageUrl = parsed.get(0);
         extractTargetItemId = itemId == null ? "" : itemId.trim();
         extractTargetTitle = itemName == null ? "" : itemName.trim();
-        extractLastDiag = "loading";
+        extractShareToken = shareToken == null ? "" : shareToken.trim();
+        extractFolderNamesJson = (folderNamesJson == null || folderNamesJson.trim().isEmpty())
+                ? "[]" : folderNamesJson.trim();
+        extractLastDiag = "loading_c1";
         extractTickCount = 0;
 
         hiddenExtractWeb = new WebView(this);
@@ -834,7 +1012,7 @@ public class MainActivity extends ComponentActivity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String u = request.getUrl().toString();
-                if (!extractDone && isCandidateMediaUrl(u, "")) {
+                if (!extractDone && myGen == extractGen && isCandidateMediaUrl(u, "")) {
                     deliverSniffedStream(u, extractLastPageUrl, view.getTitle(), "");
                     return true;
                 }
@@ -843,7 +1021,7 @@ public class MainActivity extends ComponentActivity {
 
             @Override
             public void onLoadResource(WebView view, String url) {
-                if (!extractDone && isCandidateMediaUrl(url, "")) {
+                if (!extractDone && myGen == extractGen && isCandidateMediaUrl(url, "")) {
                     deliverSniffedStream(url, extractLastPageUrl, view.getTitle(), "");
                 }
                 super.onLoadResource(view, url);
@@ -851,12 +1029,14 @@ public class MainActivity extends ComponentActivity {
 
             @Override
             public void onPageCommitVisible(WebView view, String url) {
+                if (myGen != extractGen) return;
                 if (isHttpUrl(url)) extractLastPageUrl = url;
                 view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (myGen != extractGen) return;
                 if (isHttpUrl(url)) extractLastPageUrl = url;
                 CookieManager.getInstance().flush();
                 view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
@@ -866,6 +1046,7 @@ public class MainActivity extends ComponentActivity {
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (myGen != extractGen || extractDone) return;
                 if (request.isForMainFrame()) {
                     String failing = request.getUrl().toString();
                     if (!isHttpUrl(failing)) {
@@ -874,14 +1055,37 @@ public class MainActivity extends ComponentActivity {
                             view.loadUrl(converted);
                         }
                     } else if (error != null) {
-                        extractLastDiag = "errCode=" + error.getErrorCode();
+                        extractLastDiag = "c" + (extractCandidateIndex + 1) + "_err=" + error.getErrorCode();
+                        if (extractCandidateIndex + 1 < extractCandidates.size()) {
+                            main.post(() -> {
+                                if (myGen == extractGen && !extractDone) {
+                                    advanceToNextCandidate("err:" + error.getErrorCode());
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+                if (myGen != extractGen || extractDone) return;
+                if (request.isForMainFrame() && errorResponse != null && errorResponse.getStatusCode() >= 400) {
+                    int code = errorResponse.getStatusCode();
+                    extractLastDiag = "c" + (extractCandidateIndex + 1) + "_http=" + code;
+                    if (extractCandidateIndex + 1 < extractCandidates.size()) {
+                        main.post(() -> {
+                            if (myGen == extractGen && !extractDone) {
+                                advanceToNextCandidate("http:" + code);
+                            }
+                        });
                     }
                 }
             }
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (!extractDone && isCandidateMediaRequest(request)) {
+                if (!extractDone && myGen == extractGen && isCandidateMediaRequest(request)) {
                     deliverSniffedStream(request.getUrl().toString(), extractLastPageUrl, "", "");
                 }
                 return null;
@@ -892,7 +1096,7 @@ public class MainActivity extends ComponentActivity {
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(360), dp(640));
         root.addView(hiddenExtractWeb, 0, lp);
 
-        main.postDelayed(extractTimeoutRunnable, SILENT_EXTRACT_TIMEOUT_MS);
+        main.postDelayed(extractTimeoutRunnable, SILENT_EXTRACT_MULTI_TIMEOUT_MS);
         hiddenExtractWeb.loadUrl(extractLastPageUrl);
         if (web != null) web.requestFocus();
     }
@@ -904,6 +1108,121 @@ public class MainActivity extends ComponentActivity {
             destroyWebView(hiddenExtractWeb);
             hiddenExtractWeb = null;
         }
+    }
+
+    /**
+     * Failure-only temporary visible WebView overlay so the user can bypass an unexpected gate
+     * or captcha while the exact same universal stream + JSON sniffer captures the video automatically.
+     */
+    private void showPeekOverlay(String pageUrl, String itemId, String itemName,
+                                 String shareToken, String folderNamesJson) {
+        if (!isAlive() || !isHttpUrl(pageUrl)) return;
+        stopSilentExtract();
+        hidePeek();
+
+        extractGen++;
+        final long myGen = extractGen;
+        extractDone = false;
+        peekActive = true;
+        extractLastPageUrl = pageUrl.trim();
+        extractTargetItemId = itemId == null ? "" : itemId.trim();
+        extractTargetTitle = itemName == null ? "" : itemName.trim();
+        extractShareToken = shareToken == null ? "" : shareToken.trim();
+        extractFolderNamesJson = (folderNamesJson == null || folderNamesJson.trim().isEmpty())
+                ? "[]" : folderNamesJson.trim();
+
+        peekPanel = new LinearLayout(this);
+        peekPanel.setOrientation(LinearLayout.VERTICAL);
+        peekPanel.setBackgroundColor(Color.parseColor("#0B0E14"));
+
+        LinearLayout bar = createOverlayBar(
+                getString(R.string.peek_banner),
+                () -> {
+                    if (peekWeb != null) peekWeb.reload();
+                },
+                this::hidePeek
+        );
+        peekPanel.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        peekWeb = new WebView(this);
+        configureWebView(peekWeb, true, DESKTOP_UA);
+        peekWeb.setBackgroundColor(Color.parseColor("#0B0E14"));
+        peekWeb.setFocusable(true);
+        peekWeb.setFocusableInTouchMode(true);
+        peekWeb.addJavascriptInterface(new SniffBridge(), "SniffBridge");
+        peekWeb.setWebChromeClient(new WebChromeClient());
+        peekWeb.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                String u = request.getUrl().toString();
+                if (!extractDone && myGen == extractGen && isCandidateMediaUrl(u, "")) {
+                    deliverSniffedStream(u, extractLastPageUrl, view.getTitle(), "");
+                    return true;
+                }
+                return handleWebNavigation(view, u);
+            }
+
+            @Override
+            public void onLoadResource(WebView view, String url) {
+                if (!extractDone && myGen == extractGen && isCandidateMediaUrl(url, "")) {
+                    deliverSniffedStream(url, extractLastPageUrl, view.getTitle(), "");
+                }
+                super.onLoadResource(view, url);
+            }
+
+            @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                if (myGen != extractGen) return;
+                if (isHttpUrl(url)) extractLastPageUrl = url;
+                view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (myGen != extractGen) return;
+                if (isHttpUrl(url)) extractLastPageUrl = url;
+                CookieManager.getInstance().flush();
+                view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (myGen != extractGen || !request.isForMainFrame()) return;
+                String failing = request.getUrl().toString();
+                if (!isHttpUrl(failing)) {
+                    String converted = resolveCustomSchemeToHttps(failing, extractLastPageUrl);
+                    if (converted != null && !converted.equals(extractLastPageUrl)) {
+                        view.loadUrl(converted);
+                    }
+                }
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (!extractDone && myGen == extractGen && isCandidateMediaRequest(request)) {
+                    deliverSniffedStream(request.getUrl().toString(), extractLastPageUrl, "", "");
+                }
+                return null;
+            }
+        });
+        peekPanel.addView(peekWeb, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        root.addView(peekPanel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        peekWeb.loadUrl(extractLastPageUrl);
+        peekWeb.requestFocus();
+    }
+
+    private void hidePeek() {
+        peekActive = false;
+        if (peekPanel == null) return;
+        root.removeView(peekPanel);
+        destroyWebView(peekWeb);
+        peekWeb = null;
+        peekPanel = null;
+        if (web != null) web.requestFocus();
     }
 
     private void exitFullscreen() {
@@ -934,6 +1253,11 @@ public class MainActivity extends ComponentActivity {
     private void handleBackNavigation() {
         if (customView != null) {
             exitFullscreen();
+            return;
+        }
+        if (peekPanel != null) {
+            if (peekWeb != null && peekWeb.canGoBack()) peekWeb.goBack();
+            else hidePeek();
             return;
         }
         if (loginPanel != null) {
@@ -1005,6 +1329,7 @@ public class MainActivity extends ComponentActivity {
         super.onResume();
         if (web != null) web.onResume();
         if (loginWeb != null) loginWeb.onResume();
+        if (peekWeb != null) peekWeb.onResume();
         if (hiddenExtractWeb != null) hiddenExtractWeb.onResume();
     }
 
@@ -1013,6 +1338,7 @@ public class MainActivity extends ComponentActivity {
         CookieManager.getInstance().flush();
         if (web != null) web.onPause();
         if (loginWeb != null) loginWeb.onPause();
+        if (peekWeb != null) peekWeb.onPause();
         if (hiddenExtractWeb != null) hiddenExtractWeb.onPause();
         super.onPause();
     }
@@ -1022,6 +1348,7 @@ public class MainActivity extends ComponentActivity {
         main.removeCallbacksAndMessages(null);
         pool.shutdownNow();
         stopSilentExtract();
+        hidePeek();
         destroyWebView(loginWeb);
         loginWeb = null;
         destroyWebView(web);
@@ -1306,10 +1633,26 @@ public class MainActivity extends ComponentActivity {
         }
 
         @JavascriptInterface
+        public void extractStreamList(final String candidatesJson, final String itemId, final String itemName,
+                                      final String shareToken, final String folderNamesJson) {
+            main.post(() -> startSilentExtractList(candidatesJson, itemId, itemName, shareToken, folderNamesJson));
+        }
+
+        @JavascriptInterface
+        public void showExtractPage(final String pageUrl, final String itemId, final String itemName,
+                                    final String shareToken, final String folderNamesJson) {
+            if (!isHttpUrl(pageUrl)) return;
+            main.post(() -> showPeekOverlay(pageUrl.trim(), itemId, itemName, shareToken, folderNamesJson));
+        }
+
+        @JavascriptInterface
         public void cancelExtract() {
             extractGen++;
             extractDone = true;
-            main.post(MainActivity.this::stopSilentExtract);
+            main.post(() -> {
+                stopSilentExtract();
+                hidePeek();
+            });
         }
 
         @JavascriptInterface
