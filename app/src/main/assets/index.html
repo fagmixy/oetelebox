@@ -451,6 +451,23 @@
   .sheet p { margin: 0 0 14px; color: var(--dim); font-size: 14px; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; }
   .modal-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
   .modal-actions .btn { flex: 1 1 130px; text-align: center; }
+  .qual-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .qual-btn {
+    min-height: 48px;
+    padding: 8px 16px;
+    border-radius: 10px;
+    background: var(--panel2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    font-size: 13.5px;
+    font-weight: 600;
+    transition: background .12s ease, border-color .12s ease, box-shadow .12s ease;
+  }
+  .qual-btn.active {
+    background: var(--accent2);
+    border-color: var(--accent);
+    color: #fff;
+  }
 
   /* Browser-only fallback player */
   .player {
@@ -838,8 +855,195 @@
       }
       if (info.gotItem && main) info.needLogin = false;
       return null;
+    },
+    async resolveViaRepost(item, debug, onStage, isCancelled) {
+      const token = String(Auth.token() || "").trim();
+      const itemId = String((item && (item.item_id || item.id)) || "").trim();
+      const shareHost = normalizeShareHost((this.share && this.share.host) || "");
+      const shareLink = (this.share && this.share.link) || "";
+      const shareToken = String((this.share && this.share.token) || "").trim();
+      if (!token || !itemId) {
+        if (!token) debug.push("repost: skipped (no saved token)");
+        return null;
+      }
+
+      const hosts = [...new Set([
+        shareHost,
+        "https://www.linkbox.to",
+        "https://www.linkbox.zone",
+        "https://www.telebox.online"
+      ].filter(Boolean))];
+
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const listMine = async (h, ref) => {
+        const u = h + "/api/file/my_file_list/web?" + qs({
+          sortField: "utime", sortAsc: 0, pageNo: 1, pageSize: 50, pid: 0,
+          token, platform: "web", pf: "web", lan: "en"
+        });
+        const d = await getJSON(u, ref);
+        return (d && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
+      };
+      const findImportedId = (listArr, existingIds) => {
+        for (const entry of listArr) {
+          const rid = String((entry && entry.item_rid) || "");
+          const mid = String((entry && entry.item_id) || "");
+          if (rid === itemId && mid && !existingIds.has(mid)) return mid;
+        }
+        for (const entry of listArr) {
+          const rid = String((entry && entry.item_rid) || "");
+          const mid = String((entry && entry.item_id) || "");
+          if (rid === itemId && mid) return mid;
+        }
+        return "";
+      };
+
+      for (const h of hosts) {
+        if (isCancelled && isCancelled()) return null;
+        const ref = shareLink || (h + "/");
+        const existingIds = new Set();
+        let createdNewId = "";
+        let matchedId = "";
+
+        try {
+          // Snapshot existing matching copies so only a newly imported temporary copy is auto-deleted
+          try {
+            const preList = await listMine(h, ref);
+            for (const pre of preList) {
+              if (String((pre && pre.item_rid) || "") === itemId && pre.item_id) {
+                existingIds.add(String(pre.item_id));
+              }
+            }
+          } catch (_) {}
+
+          if (isCancelled && isCancelled()) return null;
+          if (onStage) onStage("Preparing temporary stream link…");
+
+          // Follow reference flow: empty shareToken first, then shareToken fallback
+          let repostOk = false;
+          const shareTokensToTry = shareToken ? ["", shareToken] : [""];
+          for (const st of shareTokensToTry) {
+            if (isCancelled && isCancelled()) return null;
+            const repostUrl = h + "/api/file/repost?" + qs({
+              isImport: 1, pid: 0, itemIds: itemId, shareToken: st,
+              token, platform: "web", pf: "web", lan: "en"
+            });
+            const repostJson = await getJSON(repostUrl, ref);
+            const ok = repostJson && Number(repostJson.status) === 1
+              && String(repostJson.msg || "").toLowerCase() === "suc";
+            if (ok) {
+              repostOk = true;
+              break;
+            }
+            debug.push(h + " repost" + (st ? "(st)" : "") + ": " + redactSecrets(JSON.stringify(repostJson).slice(0, 140)));
+          }
+
+          if (!repostOk) continue;
+
+          for (let attempt = 0; attempt < 2 && !matchedId; attempt++) {
+            if (isCancelled && isCancelled()) break;
+            if (attempt > 0) await sleep(450);
+            const postList = await listMine(h, ref);
+            matchedId = findImportedId(postList, existingIds);
+          }
+
+          if (!matchedId) {
+            debug.push(h + " my_file_list: imported copy not found");
+            continue;
+          }
+          if (!existingIds.has(matchedId)) {
+            createdNewId = matchedId;
+          }
+
+          if (isCancelled && isCancelled()) return null;
+          if (onStage) onStage("Fetching video qualities…");
+          const detailUrl = h + "/api/file/detail?" + qs({
+            itemId: matchedId, needUser: 1, needTpInfo: 1,
+            token, platform: "web", pf: "web", lan: "en"
+          });
+          const detailJson = await getJSON(detailUrl, ref);
+          const qualities = extractQualitiesFromDetail(detailJson, h);
+          if (qualities.length) {
+            return {
+              url: qualities[0].url,
+              qualities,
+              headersJson: JSON.stringify({ Referer: h + "/", Origin: h })
+            };
+          }
+          const ii = detailJson && detailJson.data && (detailJson.data.itemInfo || detailJson.data);
+          debug.push(h + " repost detail: empty resolutionList" + (ii ? " url=" + JSON.stringify(ii.url || "").slice(0, 80) : ""));
+        } catch (e) {
+          debug.push(h + " repost err: " + redactSecrets(e.message || String(e)));
+        } finally {
+          // Always delete only the newly imported temporary copy right after extraction
+          if (createdNewId) {
+            try {
+              if (onStage) onStage("Cleaning up temporary copy…");
+              const delUrl = h + "/api/file/delete?" + qs({
+                dirIds: "", itemIds: createdNewId,
+                token, platform: "web", pf: "web", lan: "en"
+              });
+              const delJson = await getJSON(delUrl, ref);
+              if (!delJson || Number(delJson.status) !== 1) {
+                debug.push(h + " cleanup: status=" + (delJson && delJson.status));
+              }
+            } catch (de) {
+              debug.push(h + " cleanup err: " + redactSecrets(de.message || String(de)));
+            }
+          }
+        }
+      }
+      return null;
     }
   };
+
+  function redactSecrets(text) {
+    return String(text || "").replace(/([?&]token=)[^&#\s"']+/gi, "$1***");
+  }
+
+  function parseQualityRank(label) {
+    const s = String(label || "").toLowerCase();
+    const m = s.match(/(\d{3,4})\s*p?/);
+    if (m) return Number(m[1]);
+    if (/4k|uhd/.test(s)) return 2160;
+    if (/fhd|full\s*hd/.test(s)) return 1080;
+    if (/\bhd\b/.test(s)) return 720;
+    if (/\bsd\b/.test(s)) return 480;
+    if (/origin|raw|source/.test(s)) return 9999;
+    return 0;
+  }
+
+  function extractQualitiesFromDetail(detailJson, fallbackHost) {
+    const ii = detailJson && detailJson.data && (detailJson.data.itemInfo || detailJson.data);
+    if (!ii || typeof ii !== "object") return [];
+    const out = [];
+    const seen = new Set();
+    const add = (rawUrl, label) => {
+      let u = String(rawUrl || "").trim();
+      if (!u) return;
+      if (u.startsWith("//")) u = "https:" + u;
+      else if (u.startsWith("/") && fallbackHost) u = fallbackHost.replace(/\/+$/, "") + u;
+      if (!/^https?:\/\//i.test(u) || isExcludedMediaUrl(u) || seen.has(u)) return;
+      seen.add(u);
+      const cleanLabel = String(label || "").trim() || "Auto";
+      out.push({ label: cleanLabel, url: u, rank: parseQualityRank(cleanLabel) });
+    };
+    if (Array.isArray(ii.resolutionList)) {
+      for (const entry of ii.resolutionList) {
+        if (entry && typeof entry === "object") {
+          add(entry.url || entry.playUrl || entry.downloadUrl, entry.resolution || entry.name || entry.label);
+        }
+      }
+    }
+    if (!out.length) {
+      add(ii.url, ii.resolution || "Direct");
+    }
+    if (!out.length) {
+      const fallback = findUrl(detailJson, fallbackHost);
+      if (fallback) add(fallback, "Direct");
+    }
+    out.sort((a, b) => b.rank - a.rank);
+    return out;
+  }
 
   function extractHtmlTitle(html) {
     if (!html || typeof html !== "string") return "";
@@ -1437,7 +1641,7 @@
 
   function showExtractErrorModal(list, idx, forceAsk, reason, debugText, retryOverrideUrl, meta) {
     const signedIn = !!Auth.token();
-    const dbg = String(debugText || "").trim() || "(no details)";
+    const dbg = redactSecrets(String(debugText || "").trim() || "(no details)");
     const it = list[idx] || {};
     const m = meta || {};
     const candidates = Array.isArray(m.candidates) && m.candidates.length
@@ -1559,11 +1763,31 @@
     showExtractProgressModal(it.name, "Checking direct sources…");
 
     const debug = [], info = {};
-    let url = null;
-    try { url = await Api.videoUrl(it, debug, info); } catch (e) { debug.push(e.message); }
-    if (mySeq !== resolveSeq) return;
+    const shareHost = (Api.share && Api.share.host) || "";
+    let resolvedUrl = findUrl(it, shareHost);
+    let resolvedQualities = null;
+    let resolvedHeadersJson = "";
 
-    if (!url) {
+    // Prefer the proven 4-step temporary import flow when signed in
+    if (!resolvedUrl && Auth.token() && (it.item_id || it.id)) {
+      const viaRepost = await Api.resolveViaRepost(it, debug, setExtractStage, () => mySeq !== resolveSeq);
+      if (mySeq !== resolveSeq) return;
+      if (viaRepost && viaRepost.url) {
+        resolvedUrl = viaRepost.url;
+        resolvedQualities = viaRepost.qualities || null;
+        resolvedHeadersJson = viaRepost.headersJson || "";
+      }
+    }
+
+    // Fallback to direct detail API (fast check when no token or repost unavailable)
+    if (!resolvedUrl) {
+      setExtractStage("Checking direct sources…");
+      try { resolvedUrl = await Api.videoUrl(it, debug, info); } catch (e) { debug.push(redactSecrets(e.message)); }
+      if (mySeq !== resolveSeq) return;
+    }
+
+    // Final automatic fallback: silent background WebView extraction
+    if (!resolvedUrl) {
       const candidates = buildExtractCandidates(it, "");
       const itemId = String(it.item_id || it.id || "");
       const folderNames = getCurrentFolderNames();
@@ -1580,7 +1804,7 @@
     }
 
     closeModal();
-    showPlayerChooser(list, idx, url, "", "", !!forceAsk, "");
+    showPlayerChooser(list, idx, resolvedUrl, resolvedHeadersJson, "", !!forceAsk, "", resolvedQualities);
   }
 
   function openInVlc(url, title, mimeHint) {
@@ -1639,24 +1863,36 @@
     openWebPlayer(entries, startIdx);
   }
 
-  function showPlayerChooser(list, idx, url, headersJson, userAgent, forceAsk, mimeHint) {
+  function showPlayerChooser(list, idx, url, headersJson, userAgent, forceAsk, mimeHint, qualities) {
     const title = (list[idx] && list[idx].name) || "Video";
+    const qList = (Array.isArray(qualities) && qualities.length)
+      ? qualities.filter((q) => q && q.url)
+      : [{ label: "Direct", url }];
+    let selectedIdx = 0;
+    const activeUrl = () => (qList[selectedIdx] && qList[selectedIdx].url) || url;
+
     if (!forceAsk && state.defaultPlayer === "exo") {
-      openInPlayer(list, idx, url, headersJson, userAgent, mimeHint);
+      openInPlayer(list, idx, activeUrl(), headersJson, userAgent, mimeHint);
       return;
     }
     if (!forceAsk && state.defaultPlayer === "vlc") {
-      openInVlc(url, title, mimeHint);
+      openInVlc(activeUrl(), title, mimeHint);
       return;
     }
 
     let rememberChoice = false;
     const hasSavedPref = state.defaultPlayer !== "ask";
+    const showQuals = qList.length > 1;
     openModal(`
       <h4>Choose player</h4>
       <p style="margin-bottom:6px">${esc(title)}</p>
       <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Signed CDN and temporary stream links may expire or be tied to your current IP.</p>
-      <pre class="debug" style="max-height:76px;margin-bottom:12px">${esc(url)}</pre>
+      ${showQuals ? `
+        <div class="qual-row" id="csQuals" role="radiogroup" aria-label="Video quality">
+          ${qList.map((q, qi) => `<button type="button" class="qual-btn${qi === 0 ? " active" : ""}" data-qi="${qi}" role="radio" aria-checked="${qi === 0 ? "true" : "false"}">${esc(q.label)}</button>`).join("")}
+        </div>
+      ` : ""}
+      <pre class="debug" id="csUrlPreview" style="max-height:76px;margin-bottom:12px">${esc(activeUrl())}</pre>
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
         <button type="button" class="chk-btn" id="csRemember" aria-pressed="false">
           <span class="dot-sw"></span>
@@ -1671,6 +1907,18 @@
         <button class="btn ghost" id="csClose">Close</button>
       </div>`,
       (el, close) => {
+        const preview = el.querySelector("#csUrlPreview");
+        el.querySelectorAll("[data-qi]").forEach((qb) => {
+          qb.onclick = () => {
+            selectedIdx = Number(qb.dataset.qi) || 0;
+            el.querySelectorAll("[data-qi]").forEach((other, oi) => {
+              const on = oi === selectedIdx;
+              other.classList.toggle("active", on);
+              other.setAttribute("aria-checked", String(on));
+            });
+            if (preview) preview.textContent = activeUrl();
+          };
+        });
         const remBtn = el.querySelector("#csRemember");
         remBtn.onclick = () => {
           rememberChoice = !rememberChoice;
@@ -1689,15 +1937,15 @@
         el.querySelector("#csExo").onclick = () => {
           if (rememberChoice) { state.defaultPlayer = "exo"; store.set("defaultPlayer", "exo"); }
           close();
-          openInPlayer(list, idx, url, headersJson || "", userAgent || "", mimeHint || "");
+          openInPlayer(list, idx, activeUrl(), headersJson || "", userAgent || "", mimeHint || "");
         };
         el.querySelector("#csVlc").onclick = () => {
           if (rememberChoice) { state.defaultPlayer = "vlc"; store.set("defaultPlayer", "vlc"); }
-          openInVlc(url, title, mimeHint || "");
+          openInVlc(activeUrl(), title, mimeHint || "");
         };
         el.querySelector("#csCopy").onclick = () => {
-          if (window.Native && Native.copy) Native.copy(url);
-          else if (navigator.clipboard) navigator.clipboard.writeText(url);
+          if (window.Native && Native.copy) Native.copy(activeUrl());
+          else if (navigator.clipboard) navigator.clipboard.writeText(activeUrl());
         };
         el.querySelector("#csClose").onclick = close;
       }, "#csExo");
