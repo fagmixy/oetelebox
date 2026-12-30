@@ -72,7 +72,10 @@ public class MainActivity extends ComponentActivity {
     private static final int MAX_HTTP_BYTES = 8_000_000;
     private static final int TV_TEXT_ZOOM = 100;
 
-    public static final String EXTRA_OPEN_SNIFF_URL = "open_sniff_url";
+    public static final String EXTRA_AUTO_EXTRACT_URL = "auto_extract_url";
+    public static final String EXTRA_AUTO_EXTRACT_TITLE = "auto_extract_title";
+    private static final long SILENT_EXTRACT_TIMEOUT_MS = 25_000L;
+    private static final long AUTO_CLICK_INTERVAL_MS = 1_500L;
 
     private static final Pattern UNIVERSAL_MEDIA_EXT_PATTERN = Pattern.compile(
             "\\.(m3u8|mpd|mp4|m4v|mkv|avi|mov|webm|ts|flv)(\\?|#|$)",
@@ -200,11 +203,44 @@ public class MainActivity extends ComponentActivity {
     private WebChromeClient.CustomViewCallback customCallback;
     private LinearLayout loginPanel;
     private WebView loginWeb;
-    private LinearLayout sniffPanel;
-    private WebView sniffWeb;
-    private volatile boolean sniffDone;
-    private volatile String sniffLastPageUrl = "";
+    private WebView hiddenExtractWeb;
+    private volatile boolean extractDone;
+    private volatile String extractLastPageUrl = "";
+    private volatile String extractTargetTitle = "";
+    private volatile String extractTargetItemId = "";
+    private volatile String extractLastDiag = "";
+    private volatile int extractTickCount = 0;
+    private volatile long extractGen = 0L;
     private String pendingShared;
+    private String pendingAutoExtractUrl;
+    private String pendingAutoExtractTitle;
+
+    private final Runnable extractTimeoutRunnable = () -> {
+        if (!isAlive() || extractDone || hiddenExtractWeb == null) return;
+        String diag = "Timed out after " + (SILENT_EXTRACT_TIMEOUT_MS / 1000) + "s"
+                + " (ticks=" + extractTickCount
+                + (extractLastDiag.isEmpty() ? "" : ", " + extractLastDiag)
+                + ")";
+        stopSilentExtract();
+        evalJs("window.onExtractFailed && window.onExtractFailed("
+                + JSONObject.quote("Could not capture a direct video stream in time.") + ","
+                + JSONObject.quote(diag) + ")");
+    };
+
+    private final Runnable autoClickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isAlive() || extractDone || hiddenExtractWeb == null) return;
+            extractTickCount++;
+            String js = buildAutoClickJs(extractTargetTitle, extractTargetItemId);
+            hiddenExtractWeb.evaluateJavascript(js, value -> {
+                if (value != null && !"null".equals(value) && !value.isEmpty()) {
+                    extractLastDiag = "js=" + value;
+                }
+            });
+            main.postDelayed(this, AUTO_CLICK_INTERVAL_MS);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -230,7 +266,7 @@ public class MainActivity extends ComponentActivity {
                 }
                 String converted = resolveCustomSchemeToHttps(url, FALLBACK_WEB_HOST);
                 if (converted != null) {
-                    showSniff(converted);
+                    startSilentExtract(converted, "", "", "");
                 }
                 return true;
             }
@@ -270,8 +306,8 @@ public class MainActivity extends ComponentActivity {
         });
 
         pendingShared = extractShared(getIntent());
+        captureAutoExtractIntent(getIntent());
         web.loadUrl("file:///android_asset/index.html");
-        handleOpenSniffIntent(getIntent());
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -685,12 +721,13 @@ public class MainActivity extends ComponentActivity {
     }
 
     private void deliverSniffedStream(final String mediaUrl, final String pageUrl, final String titleHint, final String mimeHint) {
-        if (sniffDone || !isCandidateMediaUrl(mediaUrl, mimeHint)) return;
-        sniffDone = true;
+        if (extractDone || !isCandidateMediaUrl(mediaUrl, mimeHint)) return;
+        final long gen = extractGen;
+        extractDone = true;
 
         main.post(() -> {
-            if (!isAlive()) return;
-            String effectivePage = isHttpUrl(pageUrl) ? pageUrl : sniffLastPageUrl;
+            if (!isAlive() || gen != extractGen) return;
+            String effectivePage = isHttpUrl(pageUrl) ? pageUrl : extractLastPageUrl;
             String safeTitle = titleHint == null ? "" : titleHint.trim();
             String safeMime = mimeHint == null ? "" : mimeHint.split(";")[0].trim().toLowerCase(Locale.US);
             if (!isVideoMimeType(safeMime)) safeMime = "";
@@ -706,7 +743,7 @@ public class MainActivity extends ComponentActivity {
                 headers.put("User-Agent", DESKTOP_UA);
             } catch (Exception ignored) { }
 
-            hideSniff();
+            stopSilentExtract();
             String js = "window.onSniffed && window.onSniffed("
                     + JSONObject.quote(mediaUrl) + ","
                     + JSONObject.quote(headers.toString()) + ","
@@ -717,45 +754,88 @@ public class MainActivity extends ComponentActivity {
         });
     }
 
-    private void showSniff(String pageUrl) {
+    /**
+     * Builds the injected script that silently dismisses popups, selects the target movie
+     * inside a folder page when present, and triggers Play so Chromium requests the real CDN stream.
+     */
+    private String buildAutoClickJs(String targetTitle, String targetItemId) {
+        String safeTitle = JSONObject.quote(targetTitle == null ? "" : targetTitle.trim());
+        String safeId = JSONObject.quote(targetItemId == null ? "" : targetItemId.trim());
+        return "(function(){try{"
+                + "var targetTitle=" + safeTitle + ".toLowerCase();"
+                + "var targetId=" + safeId + ";"
+                + "function vis(el){if(!el)return false;var r=el.getBoundingClientRect();return r.width>6&&r.height>6;}"
+                + "function txt(el){return ((el&&el.innerText)||'').replace(/\\s+/g,' ').trim().toLowerCase();}"
+                + "var dismiss=document.querySelectorAll('button,[role=\"button\"],a,[class*=\"close\" i],[aria-label*=\"close\" i]');"
+                + "for(var i=0;i<dismiss.length;i++){var d=dismiss[i];if(!vis(d))continue;var t=txt(d);"
+                + "  var ar=((d.getAttribute('aria-label')||'')+' '+(d.className||'')).toLowerCase();"
+                + "  if(/^(close|later|skip|no thanks|not now|dismiss|got it|accept|accept all|continue in browser|watch in browser|stay on web|×|✕)$/.test(t)"
+                + "     ||(/close/.test(ar)&&/modal|popup|dialog|banner|overlay|app/.test(ar))){"
+                + "    try{d.click();return 'dismissed';}catch(_){}}}"
+                + "if(!window.__oeItemClicked&&(targetId||targetTitle)){"
+                + "  var normTarget=targetTitle.replace(/\\.[a-z0-9]{2,4}$/,'').replace(/[_\\.\\-]+/g,' ').trim();"
+                + "  var items=document.querySelectorAll('a,button,[role=\"button\"],[data-id],[data-item-id],[class*=\"item\" i],[class*=\"file\" i],[class*=\"card\" i],[class*=\"row\" i],li,tr');"
+                + "  var best=null,bestScore=0;"
+                + "  for(var j=0;j<items.length;j++){var el=items[j];if(!vis(el))continue;"
+                + "    var s=0;var rawTxt=txt(el);if(rawTxt.length>220)continue;"
+                + "    var href=el.getAttribute('href')||'';"
+                + "    var did=el.getAttribute('data-id')||el.getAttribute('data-item-id')||'';"
+                + "    if(targetId&&(did===targetId||href.indexOf(targetId)>=0))s=100;"
+                + "    else if(normTarget&&normTarget.length>=3){"
+                + "      var normEl=rawTxt.replace(/\\.[a-z0-9]{2,4}$/,'').replace(/[_\\.\\-]+/g,' ').trim();"
+                + "      if(normEl===normTarget)s=90;"
+                + "      else if(normEl.indexOf(normTarget)>=0)s=70-Math.min(20,Math.floor(normEl.length/15));"
+                + "      else if(normTarget.length>=6&&normEl.length>=6&&normTarget.indexOf(normEl)>=0)s=45;}"
+                + "    if(s>bestScore){bestScore=s;best=el;}}"
+                + "  if(best&&bestScore>=45){window.__oeItemClicked=true;window.__oeItemClickedAt=Date.now();"
+                + "    try{best.scrollIntoView({block:'center'});best.click();return 'clicked_item:'+bestScore;}catch(_){}}}"
+                + "var videos=document.querySelectorAll('video');"
+                + "for(var v=0;v<videos.length;v++){try{videos[v].muted=true;videos[v].play().catch(function(){});}catch(_){}}"
+                + "if(videos.length>0)return 'video_play_called';"
+                + "var waitDone=!window.__oeItemClickedAt||(Date.now()-window.__oeItemClickedAt>1200);"
+                + "if(waitDone){"
+                + "  var playBtns=document.querySelectorAll('.vjs-big-play-button,.plyr__control--overlaid,[class*=\"play-btn\" i],[class*=\"btn-play\" i],[class*=\"playbtn\" i],[aria-label*=\"play\" i],button,[role=\"button\"],a');"
+                + "  for(var p=0;p<playBtns.length;p++){var pb=playBtns[p];if(!vis(pb))continue;"
+                + "    var pt=txt(pb);var pa=((pb.getAttribute('aria-label')||'')+' '+(pb.className||'')).toLowerCase();"
+                + "    if(/vjs-big-play|plyr__control--overlaid|play-btn|btn-play|playbtn/.test(pa)"
+                + "       ||/^play(\\s+video|\\s+now)?$|^watch(\\s+now|\\s+online)?$/.test(pt)"
+                + "       ||(/\\bplay\\b/.test(pa)&&pt.length<24)){"
+                + "      try{pb.click();return 'clicked_play';}catch(_){}}}}"
+                + "return 'waiting:'+document.readyState+':v='+videos.length;"
+                + "}catch(e){return 'err:'+String(e);}})()";
+    }
+
+    /**
+     * Runs a headless/invisible WebView behind the TV UI to automatically navigate to the movie,
+     * click Play, and intercept the fresh signed CDN stream without showing the website.
+     */
+    private void startSilentExtract(String pageUrl, String itemId, String itemName, String shareToken) {
         if (!isAlive() || !isHttpUrl(pageUrl)) return;
-        if (sniffPanel != null) {
-            sniffLastPageUrl = pageUrl;
-            if (sniffWeb != null) sniffWeb.loadUrl(pageUrl);
-            return;
-        }
-        sniffDone = false;
-        sniffLastPageUrl = pageUrl;
+        stopSilentExtract();
 
-        sniffPanel = new LinearLayout(this);
-        sniffPanel.setOrientation(LinearLayout.VERTICAL);
-        sniffPanel.setBackgroundColor(Color.parseColor("#0B0E14"));
+        extractGen++;
+        extractDone = false;
+        extractLastPageUrl = pageUrl.trim();
+        extractTargetItemId = itemId == null ? "" : itemId.trim();
+        extractTargetTitle = itemName == null ? "" : itemName.trim();
+        extractLastDiag = "loading";
+        extractTickCount = 0;
 
-        LinearLayout bar = createOverlayBar(
-                getString(R.string.sniff_banner),
-                () -> {
-                    sniffDone = false;
-                    if (sniffWeb != null) sniffWeb.reload();
-                },
-                this::hideSniff
-        );
-        sniffPanel.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        sniffWeb = new WebView(this);
-        // Use Desktop Chrome UA inside sniffer to avoid aggressive linkbox:// mobile redirects
-        configureWebView(sniffWeb, true, DESKTOP_UA);
-        sniffWeb.setBackgroundColor(Color.parseColor("#0B0E14"));
-        sniffWeb.setFocusable(true);
-        sniffWeb.setFocusableInTouchMode(true);
-        sniffWeb.addJavascriptInterface(new SniffBridge(), "SniffBridge");
-        sniffWeb.setWebChromeClient(new WebChromeClient());
-        sniffWeb.setWebViewClient(new WebViewClient() {
+        hiddenExtractWeb = new WebView(this);
+        configureWebView(hiddenExtractWeb, true, DESKTOP_UA);
+        hiddenExtractWeb.setAlpha(0f);
+        hiddenExtractWeb.setFocusable(false);
+        hiddenExtractWeb.setFocusableInTouchMode(false);
+        hiddenExtractWeb.setClickable(false);
+        hiddenExtractWeb.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        hiddenExtractWeb.addJavascriptInterface(new SniffBridge(), "SniffBridge");
+        hiddenExtractWeb.setWebChromeClient(new WebChromeClient());
+        hiddenExtractWeb.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String u = request.getUrl().toString();
-                if (!sniffDone && isCandidateMediaUrl(u, "")) {
-                    deliverSniffedStream(u, sniffLastPageUrl, view.getTitle(), "");
+                if (!extractDone && isCandidateMediaUrl(u, "")) {
+                    deliverSniffedStream(u, extractLastPageUrl, view.getTitle(), "");
                     return true;
                 }
                 return handleWebNavigation(view, u);
@@ -763,23 +843,25 @@ public class MainActivity extends ComponentActivity {
 
             @Override
             public void onLoadResource(WebView view, String url) {
-                if (!sniffDone && isCandidateMediaUrl(url, "")) {
-                    deliverSniffedStream(url, sniffLastPageUrl, view.getTitle(), "");
+                if (!extractDone && isCandidateMediaUrl(url, "")) {
+                    deliverSniffedStream(url, extractLastPageUrl, view.getTitle(), "");
                 }
                 super.onLoadResource(view, url);
             }
 
             @Override
             public void onPageCommitVisible(WebView view, String url) {
-                if (isHttpUrl(url)) sniffLastPageUrl = url;
+                if (isHttpUrl(url)) extractLastPageUrl = url;
                 view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (isHttpUrl(url)) sniffLastPageUrl = url;
+                if (isHttpUrl(url)) extractLastPageUrl = url;
                 CookieManager.getInstance().flush();
                 view.evaluateJavascript(TV_SNIFF_HOOK_JS, null);
+                main.removeCallbacks(autoClickRunnable);
+                main.postDelayed(autoClickRunnable, 700);
             }
 
             @Override
@@ -787,40 +869,41 @@ public class MainActivity extends ComponentActivity {
                 if (request.isForMainFrame()) {
                     String failing = request.getUrl().toString();
                     if (!isHttpUrl(failing)) {
-                        String converted = resolveCustomSchemeToHttps(failing, sniffLastPageUrl);
-                        if (converted != null && !converted.equals(sniffLastPageUrl)) {
+                        String converted = resolveCustomSchemeToHttps(failing, extractLastPageUrl);
+                        if (converted != null && !converted.equals(extractLastPageUrl)) {
                             view.loadUrl(converted);
-                        } else if (isHttpUrl(sniffLastPageUrl)) {
-                            view.loadUrl(sniffLastPageUrl);
                         }
+                    } else if (error != null) {
+                        extractLastDiag = "errCode=" + error.getErrorCode();
                     }
                 }
             }
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (!sniffDone && isCandidateMediaRequest(request)) {
-                    deliverSniffedStream(request.getUrl().toString(), sniffLastPageUrl, "", "");
+                if (!extractDone && isCandidateMediaRequest(request)) {
+                    deliverSniffedStream(request.getUrl().toString(), extractLastPageUrl, "", "");
                 }
                 return null;
             }
         });
-        sniffPanel.addView(sniffWeb, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        root.addView(sniffPanel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        sniffWeb.loadUrl(pageUrl);
-        sniffWeb.requestFocus();
+        // Insert behind the main opaque UI WebView with real layout bounds so Chromium runs layout & clicks
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(360), dp(640));
+        root.addView(hiddenExtractWeb, 0, lp);
+
+        main.postDelayed(extractTimeoutRunnable, SILENT_EXTRACT_TIMEOUT_MS);
+        hiddenExtractWeb.loadUrl(extractLastPageUrl);
+        if (web != null) web.requestFocus();
     }
 
-    private void hideSniff() {
-        if (sniffPanel == null) return;
-        root.removeView(sniffPanel);
-        destroyWebView(sniffWeb);
-        sniffWeb = null;
-        sniffPanel = null;
-        if (web != null) web.requestFocus();
+    private void stopSilentExtract() {
+        main.removeCallbacks(extractTimeoutRunnable);
+        main.removeCallbacks(autoClickRunnable);
+        if (hiddenExtractWeb != null) {
+            destroyWebView(hiddenExtractWeb);
+            hiddenExtractWeb = null;
+        }
     }
 
     private void exitFullscreen() {
@@ -853,11 +936,6 @@ public class MainActivity extends ComponentActivity {
             exitFullscreen();
             return;
         }
-        if (sniffPanel != null) {
-            if (sniffWeb != null && sniffWeb.canGoBack()) sniffWeb.goBack();
-            else hideSniff();
-            return;
-        }
         if (loginPanel != null) {
             if (loginWeb != null && loginWeb.canGoBack()) loginWeb.goBack();
             else checkLogin(true);
@@ -879,19 +957,36 @@ public class MainActivity extends ComponentActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (handleOpenSniffIntent(intent)) return;
+        if (handleAutoExtractIntent(intent)) return;
         String link = extractShared(intent);
         if (link != null) {
             evalJs("window.openShare && window.openShare(" + JSONObject.quote(link) + ")");
         }
     }
 
-    private boolean handleOpenSniffIntent(Intent intent) {
+    private void captureAutoExtractIntent(Intent intent) {
+        if (intent == null) return;
+        String url = intent.getStringExtra(EXTRA_AUTO_EXTRACT_URL);
+        if (isHttpUrl(url)) {
+            pendingAutoExtractUrl = url.trim();
+            String t = intent.getStringExtra(EXTRA_AUTO_EXTRACT_TITLE);
+            pendingAutoExtractTitle = t == null ? "" : t.trim();
+            intent.removeExtra(EXTRA_AUTO_EXTRACT_URL);
+            intent.removeExtra(EXTRA_AUTO_EXTRACT_TITLE);
+        }
+    }
+
+    private boolean handleAutoExtractIntent(Intent intent) {
         if (intent == null) return false;
-        String sniffUrl = intent.getStringExtra(EXTRA_OPEN_SNIFF_URL);
-        if (isHttpUrl(sniffUrl)) {
-            intent.removeExtra(EXTRA_OPEN_SNIFF_URL);
-            showSniff(sniffUrl.trim());
+        String url = intent.getStringExtra(EXTRA_AUTO_EXTRACT_URL);
+        if (isHttpUrl(url)) {
+            String t = intent.getStringExtra(EXTRA_AUTO_EXTRACT_TITLE);
+            String safeTitle = t == null ? "" : t.trim();
+            intent.removeExtra(EXTRA_AUTO_EXTRACT_URL);
+            intent.removeExtra(EXTRA_AUTO_EXTRACT_TITLE);
+            evalJs("window.onRequestReextract && window.onRequestReextract("
+                    + JSONObject.quote(url.trim()) + ","
+                    + JSONObject.quote(safeTitle) + ")");
             return true;
         }
         return false;
@@ -910,7 +1005,7 @@ public class MainActivity extends ComponentActivity {
         super.onResume();
         if (web != null) web.onResume();
         if (loginWeb != null) loginWeb.onResume();
-        if (sniffWeb != null) sniffWeb.onResume();
+        if (hiddenExtractWeb != null) hiddenExtractWeb.onResume();
     }
 
     @Override
@@ -918,7 +1013,7 @@ public class MainActivity extends ComponentActivity {
         CookieManager.getInstance().flush();
         if (web != null) web.onPause();
         if (loginWeb != null) loginWeb.onPause();
-        if (sniffWeb != null) sniffWeb.onPause();
+        if (hiddenExtractWeb != null) hiddenExtractWeb.onPause();
         super.onPause();
     }
 
@@ -926,10 +1021,9 @@ public class MainActivity extends ComponentActivity {
     protected void onDestroy() {
         main.removeCallbacksAndMessages(null);
         pool.shutdownNow();
+        stopSilentExtract();
         destroyWebView(loginWeb);
         loginWeb = null;
-        destroyWebView(sniffWeb);
-        sniffWeb = null;
         destroyWebView(web);
         web = null;
         super.onDestroy();
@@ -948,7 +1042,7 @@ public class MainActivity extends ComponentActivity {
         } catch (Exception ignored) { }
     }
 
-    /** Dedicated minimal bridge for the sniffer WebView. */
+    /** Dedicated minimal bridge for the hidden stream extractor WebView. */
     final class SniffBridge {
         @JavascriptInterface
         public void reportMedia(String mediaUrl, String pageUrl) {
@@ -966,6 +1060,11 @@ public class MainActivity extends ComponentActivity {
 
         @JavascriptInterface
         public void fetch(final String id, final String url) {
+            fetch(id, url, "");
+        }
+
+        @JavascriptInterface
+        public void fetch(final String id, final String url, final String referer) {
             if (!isHttpUrl(url)) {
                 main.post(() -> evalJs("window.__native(" + JSONObject.quote(id)
                         + ",{\"status\":0,\"error\":\"Blocked non-HTTP URL\"})"));
@@ -977,6 +1076,7 @@ public class MainActivity extends ComponentActivity {
                 try {
                     CookieManager cm = CookieManager.getInstance();
                     String current = url.trim();
+                    String safeReferer = isHttpUrl(referer) ? referer.trim() : "";
                     for (int hop = 0; hop < 8; hop++) {
                         if (!isHttpUrl(current)) {
                             String converted = resolveCustomSchemeToHttps(current, url);
@@ -991,9 +1091,15 @@ public class MainActivity extends ComponentActivity {
                         c.setConnectTimeout(15_000);
                         c.setReadTimeout(20_000);
                         c.setRequestProperty("User-Agent", DESKTOP_UA);
-                        c.setRequestProperty("Accept", "application/json, text/html, */*");
+                        c.setRequestProperty("Accept", "application/json, text/plain, text/html, */*");
+                        String effectiveRef = !safeReferer.isEmpty() ? safeReferer : extractOrigin(current);
+                        if (effectiveRef != null && !effectiveRef.isEmpty()) {
+                            c.setRequestProperty("Referer", effectiveRef);
+                            String orig = extractOrigin(effectiveRef);
+                            if (orig != null) c.setRequestProperty("Origin", orig);
+                        }
                         try {
-                            String ck = cm.getCookie(current);
+                            String ck = collectCookiesForPlayback(current, effectiveRef);
                             if (ck != null && !ck.isEmpty()) {
                                 c.setRequestProperty("Cookie", ck);
                             }
@@ -1190,7 +1296,33 @@ public class MainActivity extends ComponentActivity {
         @JavascriptInterface
         public void sniff(final String pageUrl) {
             if (!isHttpUrl(pageUrl)) return;
-            main.post(() -> showSniff(pageUrl.trim()));
+            main.post(() -> startSilentExtract(pageUrl.trim(), "", "", ""));
+        }
+
+        @JavascriptInterface
+        public void extractStream(final String pageUrl, final String itemId, final String itemName, final String shareToken) {
+            if (!isHttpUrl(pageUrl)) return;
+            main.post(() -> startSilentExtract(pageUrl.trim(), itemId, itemName, shareToken));
+        }
+
+        @JavascriptInterface
+        public void cancelExtract() {
+            extractGen++;
+            extractDone = true;
+            main.post(MainActivity.this::stopSilentExtract);
+        }
+
+        @JavascriptInterface
+        public String takePendingAutoExtract() {
+            if (pendingAutoExtractUrl == null || pendingAutoExtractUrl.isEmpty()) return "";
+            JSONObject o = new JSONObject();
+            try {
+                o.put("url", pendingAutoExtractUrl);
+                o.put("title", pendingAutoExtractTitle == null ? "" : pendingAutoExtractTitle);
+            } catch (Exception ignored) { }
+            pendingAutoExtractUrl = null;
+            pendingAutoExtractTitle = null;
+            return o.toString();
         }
 
         @JavascriptInterface

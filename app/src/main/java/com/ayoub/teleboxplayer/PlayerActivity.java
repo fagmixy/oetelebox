@@ -101,7 +101,7 @@ public class PlayerActivity extends ComponentActivity {
     private Button btnPrev;
     private Button btnNext;
     private Button btnErrorNext;
-    private Button btnErrorSite;
+    private Button btnErrorReextract;
     private Button btnRetry;
     private Button btnTracks;
 
@@ -124,7 +124,7 @@ public class PlayerActivity extends ComponentActivity {
         btnPrev = findViewById(R.id.btnPrev);
         btnNext = findViewById(R.id.btnNext);
         btnErrorNext = findViewById(R.id.btnErrorNext);
-        btnErrorSite = findViewById(R.id.btnErrorSite);
+        btnErrorReextract = findViewById(R.id.btnErrorReextract);
         btnRetry = findViewById(R.id.btnRetry);
         btnTracks = findViewById(R.id.btnTracks);
 
@@ -139,7 +139,7 @@ public class PlayerActivity extends ComponentActivity {
         btnPrev.setOnClickListener(v -> playRelative(-1));
         btnNext.setOnClickListener(v -> playRelative(1));
         btnErrorNext.setOnClickListener(v -> playRelative(1));
-        btnErrorSite.setOnClickListener(v -> openFallbackSite());
+        btnErrorReextract.setOnClickListener(v -> reextractStreamSilently());
         btnTracks.setOnClickListener(v -> showTracksDialog());
         btnRetry.setOnClickListener(v -> {
             autoRetryCount = 0;
@@ -511,15 +511,17 @@ public class PlayerActivity extends ComponentActivity {
         return "";
     }
 
-    private void openFallbackSite() {
+    private void reextractStreamSilently() {
         String siteUrl = resolveFallbackPageUrl();
         if (!isHttpUrl(siteUrl)) return;
+        String title = playlist.isEmpty() ? "" : playlist.get(currentIndex).title;
         if (player != null) {
             player.pause();
         }
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        intent.putExtra(MainActivity.EXTRA_OPEN_SNIFF_URL, siteUrl);
+        intent.putExtra(MainActivity.EXTRA_AUTO_EXTRACT_URL, siteUrl);
+        intent.putExtra(MainActivity.EXTRA_AUTO_EXTRACT_TITLE, title);
         startActivity(intent);
         finish();
     }
@@ -527,7 +529,7 @@ public class PlayerActivity extends ComponentActivity {
     private void showError(String title, String detail) {
         txtErrorTitle.setText(title);
         txtErrorDetail.setText(detail == null ? "" : detail);
-        btnErrorSite.setVisibility(isHttpUrl(resolveFallbackPageUrl()) ? View.VISIBLE : View.GONE);
+        btnErrorReextract.setVisibility(isHttpUrl(resolveFallbackPageUrl()) ? View.VISIBLE : View.GONE);
         topBar.setVisibility(View.GONE);
         loadingSpinner.setVisibility(View.GONE);
         errorOverlay.setVisibility(View.VISIBLE);

@@ -8,11 +8,11 @@
     <string name="action_next">Next</string>
     <string name="action_tracks">Audio / Subs</string>
     <string name="action_open_vlc">Open in VLC</string>
-    <string name="action_open_site">Play via TeleBox site</string>
+    <string name="action_reextract">Re-extract</string>
     <string name="action_external">Open external</string>
     <string name="action_copy_link">Copy link</string>
     <string name="login_banner">Sign in with your TeleBox account (use D-pad &amp; OK)</string>
-    <string name="sniff_banner">Open the video and press Play. oetelebox will launch ExoPlayer automatically.</string>
+    <string name="sniff_banner">Resolving direct stream in background…</string>
     <string name="tracks_dialog_title">Audio &amp; Subtitle Tracks</string>
     <string name="track_audio_section">Audio</string>
     <string name="track_subtitle_section">Subtitles</string>
@@ -20,7 +20,7 @@
     <string name="track_auto">Auto / Default</string>
     <string name="no_external_player">No external video player found</string>
     <string name="msg_vlc_missing">VLC is not installed — opening player picker</string>
-    <string name="msg_catalog_link_not_stream">This is a folder/page link, not a direct video. Open it in TeleBox site first to capture the stream.</string>
+    <string name="msg_catalog_link_not_stream">This is a folder/page link, not a direct video stream.</string>
     <string name="error_no_stream">Unable to play this stream.</string>
     <string name="msg_signed_in">Signed in</string>
     <string name="msg_link_copied">Link copied</string>

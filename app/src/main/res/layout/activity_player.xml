@@ -238,7 +238,7 @@
                 android:textSize="15sp" />
 
             <Button
-                android:id="@+id/btnErrorSite"
+                android:id="@+id/btnErrorReextract"
                 android:layout_width="wrap_content"
                 android:layout_height="48dp"
                 android:layout_marginEnd="12dp"
@@ -246,7 +246,7 @@
                 android:focusable="true"
                 android:paddingStart="20dp"
                 android:paddingEnd="20dp"
-                android:text="@string/action_open_site"
+                android:text="@string/action_reextract"
                 android:textAllCaps="false"
                 android:textColor="#F1F5F9"
                 android:textSize="15sp"
