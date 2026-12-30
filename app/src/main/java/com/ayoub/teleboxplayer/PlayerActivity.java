@@ -60,6 +60,7 @@ public class PlayerActivity extends ComponentActivity {
     public static final String EXTRA_USER_AGENT = "user_agent";
     public static final String EXTRA_HEADERS_JSON = "headers_json";
     public static final String EXTRA_AUTOPLAY_NEXT = "autoplay_next";
+    public static final String EXTRA_FALLBACK_PAGE_URL = "fallback_page_url";
 
     private static final int SEEK_STEP_MS = 10_000;
     private static final int MAX_AUTO_RETRIES = 1;
@@ -67,11 +68,13 @@ public class PlayerActivity extends ComponentActivity {
     private static final class PlaylistEntry {
         final String title;
         final String url;
+        final String mimeHint;
         final Map<String, String> headers;
 
-        PlaylistEntry(String title, String url, Map<String, String> headers) {
+        PlaylistEntry(String title, String url, String mimeHint, Map<String, String> headers) {
             this.title = title;
             this.url = url;
+            this.mimeHint = mimeHint == null ? "" : mimeHint;
             this.headers = headers;
         }
     }
@@ -83,6 +86,7 @@ public class PlayerActivity extends ComponentActivity {
     private int autoRetryCount = 0;
     private boolean autoPlayNext = true;
     private String defaultUserAgent = MainActivity.UA;
+    private String fallbackPageUrl = "";
     private Map<String, String> globalHeaders = new HashMap<>();
 
     private ExoPlayer player;
@@ -97,6 +101,7 @@ public class PlayerActivity extends ComponentActivity {
     private Button btnPrev;
     private Button btnNext;
     private Button btnErrorNext;
+    private Button btnErrorSite;
     private Button btnRetry;
     private Button btnTracks;
 
@@ -119,6 +124,7 @@ public class PlayerActivity extends ComponentActivity {
         btnPrev = findViewById(R.id.btnPrev);
         btnNext = findViewById(R.id.btnNext);
         btnErrorNext = findViewById(R.id.btnErrorNext);
+        btnErrorSite = findViewById(R.id.btnErrorSite);
         btnRetry = findViewById(R.id.btnRetry);
         btnTracks = findViewById(R.id.btnTracks);
 
@@ -133,6 +139,7 @@ public class PlayerActivity extends ComponentActivity {
         btnPrev.setOnClickListener(v -> playRelative(-1));
         btnNext.setOnClickListener(v -> playRelative(1));
         btnErrorNext.setOnClickListener(v -> playRelative(1));
+        btnErrorSite.setOnClickListener(v -> openFallbackSite());
         btnTracks.setOnClickListener(v -> showTracksDialog());
         btnRetry.setOnClickListener(v -> {
             autoRetryCount = 0;
@@ -179,9 +186,14 @@ public class PlayerActivity extends ComponentActivity {
     private void parseIntent(Intent intent) {
         playlist.clear();
         globalHeaders = new HashMap<>();
+        fallbackPageUrl = "";
         if (intent == null) return;
 
         autoPlayNext = intent.getBooleanExtra(EXTRA_AUTOPLAY_NEXT, true);
+        String fb = intent.getStringExtra(EXTRA_FALLBACK_PAGE_URL);
+        if (isHttpUrl(fb)) {
+            fallbackPageUrl = fb.trim();
+        }
         String ua = intent.getStringExtra(EXTRA_USER_AGENT);
         if (ua != null && !ua.trim().isEmpty()) {
             defaultUserAgent = ua.trim();
@@ -202,12 +214,13 @@ public class PlayerActivity extends ComponentActivity {
                     if (!isHttpUrl(u)) continue;
                     String t = o.optString("title", "Video " + (i + 1)).trim();
                     if (t.isEmpty()) t = "Video " + (i + 1);
+                    String m = o.optString("mime", "").trim();
                     Map<String, String> entryHeaders = new HashMap<>(globalHeaders);
                     JSONObject hObj = o.optJSONObject("headers");
                     if (hObj != null) {
                         entryHeaders.putAll(parseHeadersObject(hObj));
                     }
-                    playlist.add(new PlaylistEntry(t, u, entryHeaders));
+                    playlist.add(new PlaylistEntry(t, u, m, entryHeaders));
                 }
             } catch (Exception ignored) { }
         }
@@ -219,6 +232,7 @@ public class PlayerActivity extends ComponentActivity {
                 playlist.add(new PlaylistEntry(
                         singleTitle == null || singleTitle.trim().isEmpty() ? getString(R.string.player_title) : singleTitle.trim(),
                         singleUrl.trim(),
+                        "",
                         new HashMap<>(globalHeaders)
                 ));
             }
@@ -387,7 +401,7 @@ public class PlayerActivity extends ComponentActivity {
         DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(httpFactory);
 
         MediaItem.Builder builder = new MediaItem.Builder().setUri(Uri.parse(entry.url));
-        String mime = guessMimeType(entry.url);
+        String mime = guessMimeType(entry.url, entry.mimeHint);
         if (mime != null) {
             builder.setMimeType(mime);
         }
@@ -405,7 +419,24 @@ public class PlayerActivity extends ComponentActivity {
         player.setPlayWhenReady(true);
     }
 
-    private String guessMimeType(String url) {
+    private String normalizeMimeHint(String raw) {
+        if (raw == null) return null;
+        String norm = raw.split(";")[0].trim().toLowerCase(Locale.US);
+        if (norm.contains("mpegurl") || norm.contains("m3u8")) return MimeTypes.APPLICATION_M3U8;
+        if (norm.contains("dash") || norm.contains("mpd")) return MimeTypes.APPLICATION_MPD;
+        if (norm.contains("matroska") || norm.contains("mkv")) return MimeTypes.VIDEO_MATROSKA;
+        if (norm.contains("webm")) return MimeTypes.VIDEO_WEBM;
+        if (norm.contains("mp2t")) return MimeTypes.VIDEO_MP2T;
+        if (norm.contains("flv")) return "video/x-flv";
+        if (norm.contains("quicktime") || norm.contains("mov")) return "video/quicktime";
+        if (norm.contains("msvideo") || norm.contains("avi")) return "video/x-msvideo";
+        if (norm.contains("mp4")) return MimeTypes.VIDEO_MP4;
+        return null;
+    }
+
+    private String guessMimeType(String url, String mimeHint) {
+        String fromHint = normalizeMimeHint(mimeHint);
+        if (fromHint != null) return fromHint;
         String clean = url.split("[?#]")[0].toLowerCase(Locale.US);
         if (clean.endsWith(".m3u8")) return MimeTypes.APPLICATION_M3U8;
         if (clean.endsWith(".mpd")) return MimeTypes.APPLICATION_MPD;
@@ -413,16 +444,18 @@ public class PlayerActivity extends ComponentActivity {
         if (clean.endsWith(".mp4") || clean.endsWith(".m4v")) return MimeTypes.VIDEO_MP4;
         if (clean.endsWith(".mkv")) return MimeTypes.VIDEO_MATROSKA;
         if (clean.endsWith(".webm")) return MimeTypes.VIDEO_WEBM;
-        // Inspect query parameter `ht=` (e.g., extensionless CDN streams like /pool/pub/...&ht=video/mp4)
+        if (clean.endsWith(".ts")) return MimeTypes.VIDEO_MP2T;
+        if (clean.endsWith(".avi")) return "video/x-msvideo";
+        if (clean.endsWith(".mov")) return "video/quicktime";
+        if (clean.endsWith(".flv")) return "video/x-flv";
+        // Inspect common query parameters used by extensionless CDN streams
         try {
-            String ht = Uri.parse(url).getQueryParameter("ht");
-            if (ht != null) {
-                String norm = ht.trim().toLowerCase(Locale.US);
-                if (norm.contains("mpegurl") || norm.contains("m3u8")) return MimeTypes.APPLICATION_M3U8;
-                if (norm.contains("dash")) return MimeTypes.APPLICATION_MPD;
-                if (norm.contains("matroska") || norm.contains("mkv")) return MimeTypes.VIDEO_MATROSKA;
-                if (norm.contains("webm")) return MimeTypes.VIDEO_WEBM;
-                if (norm.contains("mp4")) return MimeTypes.VIDEO_MP4;
+            Uri u = Uri.parse(url);
+            String[] keys = {"ht", "mime", "type", "content-type", "content_type", "format"};
+            for (String key : keys) {
+                String val = u.getQueryParameter(key);
+                String mapped = normalizeMimeHint(val);
+                if (mapped != null) return mapped;
             }
         } catch (Exception ignored) { }
         return null;
@@ -460,9 +493,41 @@ public class PlayerActivity extends ComponentActivity {
         }
     }
 
+    private String resolveFallbackPageUrl() {
+        if (isHttpUrl(fallbackPageUrl)) return fallbackPageUrl;
+        if (!playlist.isEmpty()) {
+            Map<String, String> hdrs = playlist.get(currentIndex).headers;
+            for (Map.Entry<String, String> e : hdrs.entrySet()) {
+                if ("referer".equalsIgnoreCase(e.getKey()) && isHttpUrl(e.getValue())) {
+                    return e.getValue().trim();
+                }
+            }
+        }
+        for (Map.Entry<String, String> e : globalHeaders.entrySet()) {
+            if ("referer".equalsIgnoreCase(e.getKey()) && isHttpUrl(e.getValue())) {
+                return e.getValue().trim();
+            }
+        }
+        return "";
+    }
+
+    private void openFallbackSite() {
+        String siteUrl = resolveFallbackPageUrl();
+        if (!isHttpUrl(siteUrl)) return;
+        if (player != null) {
+            player.pause();
+        }
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra(MainActivity.EXTRA_OPEN_SNIFF_URL, siteUrl);
+        startActivity(intent);
+        finish();
+    }
+
     private void showError(String title, String detail) {
         txtErrorTitle.setText(title);
         txtErrorDetail.setText(detail == null ? "" : detail);
+        btnErrorSite.setVisibility(isHttpUrl(resolveFallbackPageUrl()) ? View.VISIBLE : View.GONE);
         topBar.setVisibility(View.GONE);
         loadingSpinner.setVisibility(View.GONE);
         errorOverlay.setVisibility(View.VISIBLE);
@@ -562,7 +627,7 @@ public class PlayerActivity extends ComponentActivity {
         if (player != null) {
             player.pause();
         }
-        String mime = guessMimeType(entry.url);
+        String mime = guessMimeType(entry.url, entry.mimeHint);
         if (mime == null) mime = "video/*";
         Uri videoUri = Uri.parse(entry.url);
         // 1) Try VLC directly

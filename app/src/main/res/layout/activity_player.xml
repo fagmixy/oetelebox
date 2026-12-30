@@ -238,6 +238,21 @@
                 android:textSize="15sp" />
 
             <Button
+                android:id="@+id/btnErrorSite"
+                android:layout_width="wrap_content"
+                android:layout_height="48dp"
+                android:layout_marginEnd="12dp"
+                android:background="@drawable/tv_focus_btn"
+                android:focusable="true"
+                android:paddingStart="20dp"
+                android:paddingEnd="20dp"
+                android:text="@string/action_open_site"
+                android:textAllCaps="false"
+                android:textColor="#F1F5F9"
+                android:textSize="15sp"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/btnCopyLink"
                 android:layout_width="wrap_content"
                 android:layout_height="48dp"

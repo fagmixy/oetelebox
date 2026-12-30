@@ -809,11 +809,28 @@
     return txt.slice(0, 80);
   }
 
-  /* Extract real video links only */
-  const IMAGE_RE = /avatar|x-image-process|eo-img|\/image\/|\.(jpe?g|png|webp|gif|svg|ico|bmp)(\?|#|$)/i;
-  const VIDEO_URL_RE = /\.(mp4|mkv|avi|mov|webm|m4v|ts|flv|3gp|m3u8|mpd)(\?|#|$)|\/pool\/pub\/|[?&]ht=video(?:\/|%2f)|^https?:\/\/[^/]*nuplink[^/]*\/pool\//i;
+  /* Extract real video links universally (no domain lock) */
+  const SKIP_HOST_RE = /doubleclick|googlesyndication|adservice|adsystem|popads|analytics|tracking|pixel|beacon|telemetry|avatar|thumb|poster|cover|banner|logo|icon|sprite|x-image-process|eo-img|\/image\//i;
+  const SKIP_EXT_RE = /\.(jpe?g|png|webp|gif|svg|ico|bmp|css|m?js|map|json|xml|txt|html?|php|aspx?|woff2?|ttf|otf|eot|pdf|zip|rar|7z|wasm)(\?|#|$)/i;
+  const SKIP_API_RE = /\/api\//i;
+  const IMAGE_RE = SKIP_HOST_RE;
+  const VIDEO_MIME_RE = /^(video\/|application\/vnd\.apple\.mpegurl|application\/x-mpegurl|application\/dash\+xml)/i;
+  const VIDEO_URL_EXT_RE = /\.(mp4|mkv|avi|mov|webm|m4v|ts|flv|3gp|m3u8|mpd)(\?|#|$)/i;
+  const VIDEO_URL_HINT_RE = /([?&](ht|type|mime|content[-_]?type)=video(?:\/|%2f|[_-])|[?&]format=(m3u8|mp4|mpd|mkv|webm|flv|ts)|\/(stream|play|video|hls|dash|live|pool\/pub)\/)/i;
   const VIDEO_KEY_RE = /^(url|play_?url|download_?url|video_?url|stream_?url|src|m3u8|hls|mpd|dash|link)$/i;
   const SKIP_KEY_RE = /cover|avatar|thumb|poster|icon|image|img|pic|photo|logo|banner/i;
+  function isExcludedMediaUrl(u) {
+    return SKIP_HOST_RE.test(u) || SKIP_EXT_RE.test(u) || SKIP_API_RE.test(u);
+  }
+  function isVideoUrlMatch(u, mimeHint) {
+    if (!u || !/^https?:\/\//i.test(u)) return false;
+    if (SKIP_HOST_RE.test(u)) return false;
+    if (mimeHint && VIDEO_MIME_RE.test(String(mimeHint).split(";")[0].trim())) return true;
+    if (SKIP_EXT_RE.test(u)) return false;
+    if (VIDEO_URL_EXT_RE.test(u)) return true;
+    if (SKIP_API_RE.test(u)) return false;
+    return VIDEO_URL_HINT_RE.test(u);
+  }
   function findUrl(obj) {
     const found = [];
     (function scan(o, key, depth) {
@@ -826,10 +843,15 @@
       if (typeof o !== "string") return;
       let u = o.trim();
       if (u.startsWith("//")) u = "https:" + u;
-      else if (!/^https?:\/\//i.test(u) && /^[a-z0-9.-]+\.[a-z]{2,}\/\S+\.(mp4|m3u8|mpd|mkv|webm|mov)/i.test(u)) u = "https://" + u;
-      if (!/^https?:\/\//i.test(u) || IMAGE_RE.test(u)) return;
-      const ext = VIDEO_URL_RE.test(u), byKey = VIDEO_KEY_RE.test(key || "");
-      if (ext || byKey) found.push({ u, score: /\.(m3u8|mpd)/i.test(u) ? 0 : (/\/pool\/pub\/|[?&]ht=video/i.test(u) ? 1 : (ext ? 2 : 3)) });
+      else if (!/^https?:\/\//i.test(u) && /^[a-z0-9.-]+\.[a-z]{2,}\/\S+\.(mp4|m4v|m3u8|mpd|mkv|webm|mov|avi|ts|flv)/i.test(u)) u = "https://" + u;
+      if (!/^https?:\/\//i.test(u) || isExcludedMediaUrl(u)) return;
+      const ext = VIDEO_URL_EXT_RE.test(u);
+      const hint = VIDEO_URL_HINT_RE.test(u);
+      const byKey = VIDEO_KEY_RE.test(key || "");
+      if (ext || hint || byKey) {
+        const score = /\.(m3u8|mpd)(\?|#|$)/i.test(u) ? 0 : (ext ? 1 : (hint ? 2 : 3));
+        found.push({ u, score });
+      }
     })(obj, "", 0);
     found.sort((a, b) => a.score - b.score);
     return found.length ? found[0].u : null;
@@ -869,9 +891,8 @@
   };
   const main = $("main");
 
-  function isDirectStreamUrl(url) {
-    if (!url || !/^https?:\/\//i.test(url)) return false;
-    return VIDEO_URL_RE.test(url) && !IMAGE_RE.test(url);
+  function isDirectStreamUrl(url, mimeHint) {
+    return isVideoUrlMatch(url, mimeHint);
   }
   function isCatalogUrl(url) {
     if (!url || !/^https?:\/\//i.test(url) || isDirectStreamUrl(url)) return false;
@@ -1180,13 +1201,58 @@
     const others = items.length - nDirs - nVids;
     if (others) parts.push(others + (others > 1 ? " files" : " file"));
 
+    if (nVids && state.defaultPlayer !== "ask") {
+      parts.push("Hold OK on a video to choose player");
+    }
+
     main.innerHTML = items.length ? `
       <div class="meta">${parts.join(" · ")}</div>
       <div class="grid">${items.map((it, i) => card(it, i)).join("")}</div>`
       : `<div class="state">${state.query ? "No match for “" + esc(state.query) + "”" : "This folder is empty"}</div>`;
 
     main.querySelectorAll(".card").forEach((c) => {
-      c.onclick = () => tap(items[Number(c.dataset.i)]);
+      const it = items[Number(c.dataset.i)];
+      let holdTimer = null;
+      let didHold = false;
+      const startHold = () => {
+        if (!isVideo(it)) return;
+        didHold = false;
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => {
+          didHold = true;
+          tap(it, true);
+        }, 600);
+      };
+      const cancelHold = () => {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+      };
+      c.onclick = (e) => {
+        if (didHold) {
+          didHold = false;
+          e.preventDefault();
+          return;
+        }
+        tap(it, false);
+      };
+      if (isVideo(it)) {
+        c.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          cancelHold();
+          tap(it, true);
+        });
+        c.addEventListener("touchstart", startHold, { passive: true });
+        c.addEventListener("touchend", cancelHold);
+        c.addEventListener("touchmove", cancelHold);
+        c.addEventListener("touchcancel", cancelHold);
+        c.addEventListener("keydown", (e) => {
+          if ((e.key === "Enter" || e.key === " ") && !e.repeat) startHold();
+        });
+        c.addEventListener("keyup", (e) => {
+          if (e.key === "Enter" || e.key === " ") cancelHold();
+        });
+        c.addEventListener("blur", cancelHold);
+      }
     });
     main.querySelectorAll(".thumb img").forEach((img) => {
       img.onerror = () => {
@@ -1219,7 +1285,7 @@
     </button>`;
   }
 
-  function tap(it) {
+  function tap(it, forceAsk) {
     if (isDir(it)) {
       state.stack.push({ id: it.id, name: it.name });
       state.query = "";
@@ -1230,7 +1296,7 @@
       const vids = state.items.filter(isVideo);
       const list = vids.length && isVideo(it) ? vids : [it];
       const idx = Math.max(0, list.indexOf(it));
-      launchItem(list, idx);
+      launchItem(list, idx, !!forceAsk);
     }
   }
 
@@ -1238,7 +1304,7 @@
   let resolveSeq = 0;
   let sniffTarget = null;
 
-  async function launchItem(list, idx) {
+  async function launchItem(list, idx, forceAsk) {
     const it = list[idx];
     if (!it) return;
     const mySeq = ++resolveSeq;
@@ -1279,13 +1345,13 @@
             el.querySelector("#mLogin").onclick = () => {
               close();
               if (signedIn) Auth.logout();
-              afterLogin = () => launchItem(list, idx);
+              afterLogin = () => launchItem(list, idx, forceAsk);
               Auth.login();
             };
           }, "#mLogin");
       } else {
         const dbg = debug.join("\n\n") || "(no reply)";
-        sniffTarget = { list, idx, mySeq };
+        sniffTarget = { list, idx, mySeq, forceAsk: !!forceAsk };
         openModal(`
           <h4>Folder link — no direct stream yet</h4>
           <p>The current link is a catalog/folder page, not a direct video file. Open it in the TeleBox site first so oetelebox can capture the stream for ExoPlayer or VLC.</p>
@@ -1304,7 +1370,7 @@
             el.querySelector("#mClose").onclick = close;
             el.querySelector("#mRetryApi").onclick = () => {
               close();
-              launchItem(list, idx);
+              launchItem(list, idx, forceAsk);
             };
             el.querySelector("#mVlcWarn").onclick = () => {
               const msg = "This is a folder/page link. Press \"Play via TeleBox site\" first to capture the direct stream.";
@@ -1326,11 +1392,11 @@
     }
 
     closeModal();
-    showPlayerChooser(list, idx, url, "", "", false);
+    showPlayerChooser(list, idx, url, "", "", !!forceAsk, "");
   }
 
-  function openInVlc(url, title) {
-    if (isCatalogUrl(url) || !isDirectStreamUrl(url)) {
+  function openInVlc(url, title, mimeHint) {
+    if (isCatalogUrl(url) || !isDirectStreamUrl(url, mimeHint)) {
       const msg = "This is a folder/page link, not a direct video stream. Open it in TeleBox site first.";
       if (window.Native && Native.toast) Native.toast(msg);
       else alert(msg);
@@ -1340,7 +1406,7 @@
     else window.open(url);
   }
 
-  function openInPlayer(list, idx, resolvedUrl, headersJson, userAgent) {
+  function openInPlayer(list, idx, resolvedUrl, headersJson, userAgent, mimeHint) {
     let parsedHeaders = null;
     if (headersJson && typeof headersJson === "string") {
       try { parsedHeaders = JSON.parse(headersJson); } catch (_) { parsedHeaders = null; }
@@ -1355,15 +1421,21 @@
         title: entry.name || "Video",
         url: u
       };
+      if (i === idx && mimeHint) item.mime = mimeHint;
       if (i === idx && parsedHeaders) item.headers = parsedHeaders;
       entries.push(item);
     });
     if (!entries.length) {
-      const single = { title: list[idx].name || "Video", url: resolvedUrl };
+      const single = { title: (list[idx] && list[idx].name) || "Video", url: resolvedUrl };
+      if (mimeHint) single.mime = mimeHint;
       if (parsedHeaders) single.headers = parsedHeaders;
       entries.push(single);
       startIdx = 0;
     }
+
+    const fallbackPageUrl = (Api.share && Api.share.link)
+      || (parsedHeaders && (parsedHeaders.Referer || parsedHeaders.referer))
+      || "";
 
     if (window.Native && Native.playVideo) {
       Native.playVideo(
@@ -1371,35 +1443,47 @@
         startIdx,
         userAgent || "",
         headersJson || "",
-        !!state.autoplay
+        !!state.autoplay,
+        fallbackPageUrl
       );
       return;
     }
     openWebPlayer(entries, startIdx);
   }
 
-  function showPlayerChooser(list, idx, url, headersJson, userAgent, forceAsk) {
+  function showPlayerChooser(list, idx, url, headersJson, userAgent, forceAsk, mimeHint) {
     const title = (list[idx] && list[idx].name) || "Video";
     if (!forceAsk && state.defaultPlayer === "exo") {
-      openInPlayer(list, idx, url, headersJson, userAgent);
+      openInPlayer(list, idx, url, headersJson, userAgent, mimeHint);
       return;
     }
     if (!forceAsk && state.defaultPlayer === "vlc") {
-      openInVlc(url, title);
+      openInVlc(url, title, mimeHint);
       return;
     }
 
+    let parsedHeaders = null;
+    if (headersJson && typeof headersJson === "string") {
+      try { parsedHeaders = JSON.parse(headersJson); } catch (_) { parsedHeaders = null; }
+    }
+    const siteFallback = (Api.share && Api.share.link)
+      || (parsedHeaders && (parsedHeaders.Referer || parsedHeaders.referer))
+      || "";
     let rememberChoice = false;
-    const canSniff = !!(Api.share && Api.share.link);
+    const canSniff = !!siteFallback;
+    const hasSavedPref = state.defaultPlayer !== "ask";
     openModal(`
       <h4>Choose player</h4>
       <p style="margin-bottom:6px">${esc(title)}</p>
-      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Signed CDN links (e.g. <code>nuplink</code>) expire over time and may be tied to your current IP.</p>
+      <p style="font-size:12.5px;color:var(--dim);margin-bottom:10px">Signed CDN and temporary stream links may expire or be tied to your current IP.</p>
       <pre class="debug" style="max-height:76px;margin-bottom:12px">${esc(url)}</pre>
-      <button type="button" class="chk-btn" id="csRemember" aria-pressed="false" style="margin-bottom:6px">
-        <span class="dot-sw"></span>
-        <span>Remember my choice</span>
-      </button>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+        <button type="button" class="chk-btn" id="csRemember" aria-pressed="false">
+          <span class="dot-sw"></span>
+          <span>Remember my choice</span>
+        </button>
+        ${hasSavedPref ? `<button type="button" class="chk-btn" id="csResetPref">Reset default (${playerPrefLabel(state.defaultPlayer)})</button>` : ""}
+      </div>
       <div class="modal-actions">
         <button class="btn" id="csExo">ExoPlayer</button>
         <button class="btn ghost" id="csVlc">Open in VLC</button>
@@ -1414,21 +1498,30 @@
           remBtn.setAttribute("aria-pressed", String(rememberChoice));
           remBtn.querySelector(".dot-sw").classList.toggle("on", rememberChoice);
         };
+        const resetBtn = el.querySelector("#csResetPref");
+        if (resetBtn) {
+          resetBtn.onclick = () => {
+            state.defaultPlayer = "ask";
+            store.set("defaultPlayer", "ask");
+            resetBtn.remove();
+            if (window.Native && Native.toast) Native.toast("Default player reset to Ask every time");
+          };
+        }
         el.querySelector("#csExo").onclick = () => {
           if (rememberChoice) { state.defaultPlayer = "exo"; store.set("defaultPlayer", "exo"); }
           close();
-          openInPlayer(list, idx, url, headersJson || "", userAgent || "");
+          openInPlayer(list, idx, url, headersJson || "", userAgent || "", mimeHint || "");
         };
         el.querySelector("#csVlc").onclick = () => {
           if (rememberChoice) { state.defaultPlayer = "vlc"; store.set("defaultPlayer", "vlc"); }
-          openInVlc(url, title);
+          openInVlc(url, title, mimeHint || "");
         };
         if (canSniff) {
           el.querySelector("#csSite").onclick = () => {
-            sniffTarget = { list, idx, mySeq: ++resolveSeq };
+            sniffTarget = { list, idx, mySeq: ++resolveSeq, forceAsk: true };
             close();
-            if (window.Native && Native.sniff) Native.sniff(Api.share.link);
-            else window.open(Api.share.link);
+            if (window.Native && Native.sniff) Native.sniff(siteFallback);
+            else window.open(siteFallback);
           };
         }
         el.querySelector("#csCopy").onclick = () => {
@@ -1439,11 +1532,17 @@
       }, "#csExo");
   }
 
-  window.onSniffed = (url, headersJson, userAgent) => {
-    if (!sniffTarget || !url) return;
-    const { list, idx } = sniffTarget;
-    sniffTarget = null;
-    showPlayerChooser(list, idx, url, headersJson || "", userAgent || "", true);
+  window.onSniffed = (url, headersJson, userAgent, pageTitle, mimeHint) => {
+    if (!url) return;
+    if (sniffTarget) {
+      const { list, idx, forceAsk } = sniffTarget;
+      sniffTarget = null;
+      if (pageTitle && list[idx] && !list[idx].name) list[idx].name = pageTitle;
+      showPlayerChooser(list, idx, url, headersJson || "", userAgent || "", !!forceAsk, mimeHint || "");
+      return;
+    }
+    const fallbackTitle = (pageTitle && String(pageTitle).trim()) || "Captured stream";
+    showPlayerChooser([{ name: fallbackTitle, url }], 0, url, headersJson || "", userAgent || "", false, mimeHint || "");
   };
 
   /* ---------- Browser-only fallback player ---------- */

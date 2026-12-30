@@ -72,14 +72,24 @@ public class MainActivity extends ComponentActivity {
     private static final int MAX_HTTP_BYTES = 8_000_000;
     private static final int TV_TEXT_ZOOM = 100;
 
-    private static final Pattern MEDIA_PATTERN = Pattern.compile(
-            "\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern DYNAMIC_MEDIA_PATTERN = Pattern.compile(
-            "(/pool/pub/|[?&]ht=video(?:/|%2f)|^https?://[^/]*nuplink[^/]*/pool/)",
+    public static final String EXTRA_OPEN_SNIFF_URL = "open_sniff_url";
+
+    private static final Pattern UNIVERSAL_MEDIA_EXT_PATTERN = Pattern.compile(
+            "\\.(m3u8|mpd|mp4|m4v|mkv|avi|mov|webm|ts|flv)(\\?|#|$)",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern SKIP_MEDIA_PATTERN = Pattern.compile(
-            "\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|doubleclick|googlesyndication|analytics|avatar|thumb|poster|x-image-process|eo-img|/image/",
+    private static final Pattern UNIVERSAL_MEDIA_HINT_PATTERN = Pattern.compile(
+            "([?&](ht|type|mime|content[-_]?type)=video(?:\\/|%2f|[_-])"
+                    + "|[?&]format=(m3u8|mp4|mpd|mkv|webm|flv|ts)"
+                    + "|\\/(stream|play|video|hls|dash|live|pool\\/pub)\\/)",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern NON_VIDEO_EXT_PATTERN = Pattern.compile(
+            "\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|m?js|map|json|xml|txt|html?|php|aspx?|woff2?|ttf|otf|eot|pdf|zip|rar|7z|wasm)(\\?|#|$)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SKIP_HOST_OR_PATH_PATTERN = Pattern.compile(
+            "doubleclick|googlesyndication|adservice|adsystem|popads|analytics|tracking|pixel|beacon|telemetry|avatar|thumb|poster|cover|banner|logo|icon|sprite|x-image-process|eo-img|\\/image\\/",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SKIP_API_PATH_PATTERN = Pattern.compile(
+            "\\/api\\/", Pattern.CASE_INSENSITIVE);
     private static final Pattern HTTP_LINK_PATTERN = Pattern.compile("https?://\\S+");
     private static final Pattern FALLBACK_URL_PATTERN = Pattern.compile(
             "S\\.browser_fallback_url=([^;]+)", Pattern.CASE_INSENSITIVE);
@@ -141,25 +151,44 @@ public class MainActivity extends ComponentActivity {
             + "  (document.head||document.documentElement).appendChild(st);"
             + "}"
             + "if(window.__oeSniffHooked)return;window.__oeSniffHooked=true;"
-            + "var MEDIA_RE=/\\.(m3u8|mpd|mp4|mkv|webm|mov)(\\?|#|$)|\\/pool\\/pub\\/|[?&]ht=video(?:\\/|%2f)|^https?:\\/\\/[^/]*nuplink[^/]*\\/pool\\//i;"
-            + "var SKIP_RE=/\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|js|woff2?|ttf)(\\?|#|$)|avatar|thumb|poster|analytics|x-image-process|eo-img|\\/image\\//i;"
-            + "function report(u){try{if(!u||typeof u!=='string')return;"
-            + "  if(u.indexOf('//')===0)u='https:'+u;"
-            + "  if(/^https?:\\/\\//i.test(u)&&MEDIA_RE.test(u)&&!SKIP_RE.test(u)&&window.SniffBridge&&SniffBridge.reportMedia){"
-            + "    SniffBridge.reportMedia(u,location.href);}"
+            + "var MEDIA_EXT_RE=/\\.(m3u8|mpd|mp4|m4v|mkv|avi|mov|webm|ts|flv)(\\?|#|$)/i;"
+            + "var MEDIA_HINT_RE=/([?&](ht|type|mime|content[-_]?type)=video(?:\\/|%2f|[_-])|[?&]format=(m3u8|mp4|mpd|mkv|webm|flv|ts)|\\/(stream|play|video|hls|dash|live|pool\\/pub)\\/)/i;"
+            + "var SKIP_EXT_RE=/\\.(jpe?g|png|webp|gif|svg|ico|bmp|css|m?js|map|json|xml|txt|html?|php|aspx?|woff2?|ttf|otf|eot|pdf|zip|rar|7z|wasm)(\\?|#|$)/i;"
+            + "var SKIP_AD_RE=/doubleclick|googlesyndication|adservice|adsystem|popads|analytics|tracking|pixel|beacon|telemetry|avatar|thumb|poster|cover|banner|logo|icon|sprite|x-image-process|eo-img|\\/image\\//i;"
+            + "var SKIP_API_RE=/\\/api\\//i;"
+            + "var VIDEO_MIME_RE=/^(video\\/|application\\/vnd\\.apple\\.mpegurl|application\\/x-mpegurl|application\\/dash\\+xml)/i;"
+            + "function normUrl(u){if(!u||typeof u!=='string')return '';u=u.trim();if(u.indexOf('//')===0)return 'https:'+u;return u;}"
+            + "function report(raw,mime){try{"
+            + "  var u=normUrl(raw);"
+            + "  if(!u||/^blob:/i.test(u)||!/^https?:\\/\\//i.test(u))return;"
+            + "  var m=String(mime||'').split(';')[0].trim().toLowerCase();"
+            + "  var mimeOk=VIDEO_MIME_RE.test(m);"
+            + "  if(SKIP_AD_RE.test(u))return;"
+            + "  if(!mimeOk&&(SKIP_EXT_RE.test(u)||SKIP_API_RE.test(u)))return;"
+            + "  if(mimeOk||MEDIA_EXT_RE.test(u)||MEDIA_HINT_RE.test(u)){"
+            + "    if(window.SniffBridge&&SniffBridge.reportMedia){"
+            + "      SniffBridge.reportMedia(u,location.href,document.title||'',m);"
+            + "    }"
+            + "  }"
             + "}catch(_){}}"
             + "var origOpen=window.open;"
             + "window.open=function(u){try{if(typeof u==='string'&&!/^https?:\\/\\//i.test(u)&&!u.startsWith('/'))return null;}catch(_){}"
             + "  return origOpen?origOpen.apply(window,arguments):null;};"
             + "if(window.fetch){var origFetch=window.fetch;window.fetch=function(input){"
-            + "  try{var u=typeof input==='string'?input:(input&&input.url);report(u);}catch(_){}"
-            + "  return origFetch.apply(this,arguments);};}"
-            + "if(window.XMLHttpRequest){var origXhr=XMLHttpRequest.prototype.open;"
-            + "  XMLHttpRequest.prototype.open=function(m,u){try{report(String(u||''));}catch(_){}return origXhr.apply(this,arguments);};}"
+            + "  var u='';try{u=typeof input==='string'?input:(input&&input.url)||'';report(u,'');}catch(_){}"
+            + "  var p=origFetch.apply(this,arguments);"
+            + "  try{if(p&&p.then){p.then(function(res){try{var ct=res&&res.headers&&res.headers.get('content-type');if(ct)report((res&&res.url)||u,ct);}catch(_){}}).catch(function(){});}}catch(_){}"
+            + "  return p;};}"
+            + "if(window.XMLHttpRequest){"
+            + "  var origXhrOpen=XMLHttpRequest.prototype.open;"
+            + "  var origXhrSend=XMLHttpRequest.prototype.send;"
+            + "  XMLHttpRequest.prototype.open=function(m,u){try{this.__oeUrl=String(u||'');report(this.__oeUrl,'');}catch(_){}return origXhrOpen.apply(this,arguments);};"
+            + "  XMLHttpRequest.prototype.send=function(){try{var self=this;this.addEventListener('readystatechange',function(){try{if(self.readyState>=2){var ct=self.getResponseHeader('content-type');if(ct)report(self.responseURL||self.__oeUrl,ct);}}catch(_){}});this.addEventListener('load',function(){try{var ct=self.getResponseHeader('content-type');if(ct)report(self.responseURL||self.__oeUrl,ct);}catch(_){}});}catch(_){}return origXhrSend.apply(this,arguments);};"
+            + "}"
             + "if(window.HTMLMediaElement){var origPlay=HTMLMediaElement.prototype.play;"
-            + "  HTMLMediaElement.prototype.play=function(){try{report(this.currentSrc||this.src);var srcEl=this.querySelector&&this.querySelector('source[src]');if(srcEl)report(srcEl.src);}catch(_){}"
+            + "  HTMLMediaElement.prototype.play=function(){try{report(this.currentSrc||this.src,'');var srcEl=this.querySelector&&this.querySelector('source[src]');if(srcEl)report(srcEl.src,srcEl.type||'');}catch(_){}"
             + "  return origPlay.apply(this,arguments);};}"
-            + "setInterval(function(){try{document.querySelectorAll('video,source').forEach(function(el){report(el.currentSrc||el.src);});}catch(_){}},1200);"
+            + "setInterval(function(){try{document.querySelectorAll('video,source').forEach(function(el){report(el.currentSrc||el.src,el.type||'');});}catch(_){}},1200);"
             + "}catch(e){}})()";
 
     private final ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -242,6 +271,7 @@ public class MainActivity extends ComponentActivity {
 
         pendingShared = extractShared(getIntent());
         web.loadUrl("file:///android_asset/index.html");
+        handleOpenSniffIntent(getIntent());
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -565,7 +595,9 @@ public class MainActivity extends ComponentActivity {
         Map<String, String> merged = new LinkedHashMap<>();
         String[] targets = {
                 mediaUrl,
+                extractOrigin(mediaUrl),
                 pageUrl,
+                extractOrigin(pageUrl),
                 "https://www.linkbox.to",
                 "https://www.linkbox.zone",
                 "https://lbx.zone",
@@ -594,26 +626,74 @@ public class MainActivity extends ComponentActivity {
         return sb.toString();
     }
 
-    private boolean isCandidateMediaUrl(String url) {
+    private boolean isVideoMimeType(String mimeHint) {
+        if (mimeHint == null) return false;
+        String m = mimeHint.split(";")[0].trim().toLowerCase(Locale.US);
+        return m.startsWith("video/")
+                || "application/vnd.apple.mpegurl".equals(m)
+                || "application/x-mpegurl".equals(m)
+                || "application/dash+xml".equals(m);
+    }
+
+    private boolean isCandidateMediaUrl(String url, String mimeHint) {
         if (!isHttpUrl(url)) return false;
-        if (SKIP_MEDIA_PATTERN.matcher(url).find()) return false;
-        return MEDIA_PATTERN.matcher(url).find() || DYNAMIC_MEDIA_PATTERN.matcher(url).find();
+        if (SKIP_HOST_OR_PATH_PATTERN.matcher(url).find()) return false;
+        if (isVideoMimeType(mimeHint)) return true;
+        if (NON_VIDEO_EXT_PATTERN.matcher(url).find()) return false;
+        if (UNIVERSAL_MEDIA_EXT_PATTERN.matcher(url).find()) return true;
+        if (SKIP_API_PATH_PATTERN.matcher(url).find()) return false;
+        return UNIVERSAL_MEDIA_HINT_PATTERN.matcher(url).find();
+    }
+
+    private boolean isCandidateMediaRequest(WebResourceRequest request) {
+        if (request == null || request.getUrl() == null) return false;
+        String url = request.getUrl().toString();
+        if (!isHttpUrl(url)) return false;
+        if (SKIP_HOST_OR_PATH_PATTERN.matcher(url).find()) return false;
+        if (UNIVERSAL_MEDIA_EXT_PATTERN.matcher(url).find()) return true;
+        if (NON_VIDEO_EXT_PATTERN.matcher(url).find()) return false;
+        if (request.isForMainFrame()) return false;
+
+        Map<String, String> hdrs = request.getRequestHeaders();
+        if (hdrs != null) {
+            for (Map.Entry<String, String> e : hdrs.entrySet()) {
+                String k = e.getKey() == null ? "" : e.getKey().toLowerCase(Locale.US);
+                String v = e.getValue() == null ? "" : e.getValue().toLowerCase(Locale.US);
+                if ("sec-fetch-dest".equals(k) && "video".equals(v)) {
+                    return true;
+                }
+                if ("accept".equals(k) && (v.contains("video/")
+                        || v.contains("application/vnd.apple.mpegurl")
+                        || v.contains("application/x-mpegurl")
+                        || v.contains("application/dash+xml"))) {
+                    return true;
+                }
+                if ("range".equals(k) && v.startsWith("bytes=") && !SKIP_API_PATH_PATTERN.matcher(url).find()) {
+                    return true;
+                }
+            }
+        }
+        return !SKIP_API_PATH_PATTERN.matcher(url).find()
+                && UNIVERSAL_MEDIA_HINT_PATTERN.matcher(url).find();
     }
 
     private boolean isCatalogLink(String url) {
-        if (!isHttpUrl(url) || isCandidateMediaUrl(url)) return false;
+        if (!isHttpUrl(url) || isCandidateMediaUrl(url, "")) return false;
         String lower = url.toLowerCase(Locale.US);
         return lower.matches("^https?://[^/]*(linkbox|telebox|lbx)\\.[^/]+/(i|s|d|f)/.*")
                 || lower.contains("sharetoken=");
     }
 
-    private void deliverSniffedStream(final String mediaUrl, final String pageUrl) {
-        if (sniffDone || !isCandidateMediaUrl(mediaUrl)) return;
+    private void deliverSniffedStream(final String mediaUrl, final String pageUrl, final String titleHint, final String mimeHint) {
+        if (sniffDone || !isCandidateMediaUrl(mediaUrl, mimeHint)) return;
         sniffDone = true;
 
         main.post(() -> {
             if (!isAlive()) return;
             String effectivePage = isHttpUrl(pageUrl) ? pageUrl : sniffLastPageUrl;
+            String safeTitle = titleHint == null ? "" : titleHint.trim();
+            String safeMime = mimeHint == null ? "" : mimeHint.split(";")[0].trim().toLowerCase(Locale.US);
+            if (!isVideoMimeType(safeMime)) safeMime = "";
             JSONObject headers = new JSONObject();
             try {
                 String cookies = collectCookiesForPlayback(mediaUrl, effectivePage);
@@ -630,7 +710,9 @@ public class MainActivity extends ComponentActivity {
             String js = "window.onSniffed && window.onSniffed("
                     + JSONObject.quote(mediaUrl) + ","
                     + JSONObject.quote(headers.toString()) + ","
-                    + JSONObject.quote(DESKTOP_UA) + ")";
+                    + JSONObject.quote(DESKTOP_UA) + ","
+                    + JSONObject.quote(safeTitle) + ","
+                    + JSONObject.quote(safeMime) + ")";
             evalJs(js);
         });
     }
@@ -672,11 +754,19 @@ public class MainActivity extends ComponentActivity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 String u = request.getUrl().toString();
-                if (!sniffDone && isCandidateMediaUrl(u)) {
-                    deliverSniffedStream(u, sniffLastPageUrl);
+                if (!sniffDone && isCandidateMediaUrl(u, "")) {
+                    deliverSniffedStream(u, sniffLastPageUrl, view.getTitle(), "");
                     return true;
                 }
                 return handleWebNavigation(view, u);
+            }
+
+            @Override
+            public void onLoadResource(WebView view, String url) {
+                if (!sniffDone && isCandidateMediaUrl(url, "")) {
+                    deliverSniffedStream(url, sniffLastPageUrl, view.getTitle(), "");
+                }
+                super.onLoadResource(view, url);
             }
 
             @Override
@@ -709,9 +799,8 @@ public class MainActivity extends ComponentActivity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                String u = request.getUrl().toString();
-                if (!sniffDone && isCandidateMediaUrl(u)) {
-                    deliverSniffedStream(u, sniffLastPageUrl);
+                if (!sniffDone && isCandidateMediaRequest(request)) {
+                    deliverSniffedStream(request.getUrl().toString(), sniffLastPageUrl, "", "");
                 }
                 return null;
             }
@@ -790,10 +879,22 @@ public class MainActivity extends ComponentActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (handleOpenSniffIntent(intent)) return;
         String link = extractShared(intent);
         if (link != null) {
             evalJs("window.openShare && window.openShare(" + JSONObject.quote(link) + ")");
         }
+    }
+
+    private boolean handleOpenSniffIntent(Intent intent) {
+        if (intent == null) return false;
+        String sniffUrl = intent.getStringExtra(EXTRA_OPEN_SNIFF_URL);
+        if (isHttpUrl(sniffUrl)) {
+            intent.removeExtra(EXTRA_OPEN_SNIFF_URL);
+            showSniff(sniffUrl.trim());
+            return true;
+        }
+        return false;
     }
 
     private String extractShared(Intent intent) {
@@ -851,7 +952,12 @@ public class MainActivity extends ComponentActivity {
     final class SniffBridge {
         @JavascriptInterface
         public void reportMedia(String mediaUrl, String pageUrl) {
-            deliverSniffedStream(mediaUrl, pageUrl);
+            deliverSniffedStream(mediaUrl, pageUrl, "", "");
+        }
+
+        @JavascriptInterface
+        public void reportMedia(String mediaUrl, String pageUrl, String title, String mimeHint) {
+            deliverSniffedStream(mediaUrl, pageUrl, title, mimeHint);
         }
     }
 
@@ -949,6 +1055,11 @@ public class MainActivity extends ComponentActivity {
 
         @JavascriptInterface
         public void playVideo(final String playlistJson, final int startIndex, final String userAgent, final String headersJson, final boolean autoPlayNext) {
+            playVideo(playlistJson, startIndex, userAgent, headersJson, autoPlayNext, "");
+        }
+
+        @JavascriptInterface
+        public void playVideo(final String playlistJson, final int startIndex, final String userAgent, final String headersJson, final boolean autoPlayNext, final String fallbackPageUrl) {
             main.post(() -> {
                 if (!isAlive()) return;
                 Intent intent = new Intent(MainActivity.this, PlayerActivity.class);
@@ -957,6 +1068,9 @@ public class MainActivity extends ComponentActivity {
                 intent.putExtra(PlayerActivity.EXTRA_USER_AGENT, userAgent == null || userAgent.trim().isEmpty() ? DESKTOP_UA : userAgent.trim());
                 intent.putExtra(PlayerActivity.EXTRA_HEADERS_JSON, headersJson == null ? "" : headersJson);
                 intent.putExtra(PlayerActivity.EXTRA_AUTOPLAY_NEXT, autoPlayNext);
+                if (isHttpUrl(fallbackPageUrl)) {
+                    intent.putExtra(PlayerActivity.EXTRA_FALLBACK_PAGE_URL, fallbackPageUrl.trim());
+                }
                 startActivity(intent);
             });
         }
@@ -988,9 +1102,25 @@ public class MainActivity extends ComponentActivity {
                 String safeTitle = title == null ? "" : title;
                 String mime = "video/*";
                 try {
-                    String ht = videoUri.getQueryParameter("ht");
-                    if (ht != null && ht.toLowerCase(Locale.US).contains("video/")) {
-                        mime = ht.trim().toLowerCase(Locale.US);
+                    String[] keys = {"ht", "mime", "type", "content-type"};
+                    for (String key : keys) {
+                        String val = videoUri.getQueryParameter(key);
+                        if (val != null && val.toLowerCase(Locale.US).contains("video/")) {
+                            mime = val.trim().toLowerCase(Locale.US);
+                            break;
+                        }
+                    }
+                    if ("video/*".equals(mime)) {
+                        String clean = trimmed.split("[?#]")[0].toLowerCase(Locale.US);
+                        if (clean.endsWith(".m3u8")) mime = "application/vnd.apple.mpegurl";
+                        else if (clean.endsWith(".mpd")) mime = "application/dash+xml";
+                        else if (clean.endsWith(".mp4") || clean.endsWith(".m4v")) mime = "video/mp4";
+                        else if (clean.endsWith(".mkv")) mime = "video/x-matroska";
+                        else if (clean.endsWith(".webm")) mime = "video/webm";
+                        else if (clean.endsWith(".ts")) mime = "video/mp2t";
+                        else if (clean.endsWith(".avi")) mime = "video/x-msvideo";
+                        else if (clean.endsWith(".mov")) mime = "video/quicktime";
+                        else if (clean.endsWith(".flv")) mime = "video/x-flv";
                     }
                 } catch (Exception ignored) { }
                 // 1) Try VLC directly
